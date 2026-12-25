@@ -1,117 +1,44 @@
 import { createNeuralStrategy } from '../src/ai/neuralStrategy';
 import { traditionalStrategy } from '../src/ai/traditionalStrategy';
-import { FIELD, createInitialState } from '../src/game/model';
-import { simulateMatch } from '../src/game/match';
-import type { Strategy } from '../src/game/strategy';
-import { readFileSync } from 'node:fs';
-import { loadWeightsPayload } from './coach-neural';
+import { AI_HZ, PHYSICS_HZ, simulateMatch } from '../src/game/match';
+import { resolveArenaConfig } from '../src/game/model';
 
-declare const process: {
-  argv: string[];
-};
+const seconds = Number(process.argv[2] ?? '45');
+const frames = Math.max(1, Math.round(seconds * PHYSICS_HZ));
 
-type ResultRow = {
-  red: string;
-  blue: string;
-  redGoals: number;
-  blueGoals: number;
-  ballX: number;
-};
-
-const args = parseArgs(process.argv.slice(2));
-const neural = createNeuralStrategy({
-  name: 'neural',
-  weights: args.input ? loadWeightsPayload(readFileSync(args.input, 'utf8')) : undefined
+const arenaConfig = resolveArenaConfig();
+const result = simulateMatch({
+  red: traditionalStrategy,
+  blue: createNeuralStrategy(),
+  frames,
+  arenaConfig
 });
-const pairings: Array<[Strategy, Strategy]> = [
-  [traditionalStrategy, neural],
-  [neural, traditionalStrategy]
-];
 
-const rows: ResultRow[] = [];
-for (let i = 0; i < args.matches; i += 1) {
-  const [red, blue] = pairings[i % pairings.length];
-  const result = simulateMatch({
-    red,
-    blue,
-    frames: args.frames,
-    initialState: createSeededInitialState(args.seed, i)
-  });
-  rows.push({
-    red: red.name,
-    blue: blue.name,
-    redGoals: result.state.score.red,
-    blueGoals: result.state.score.blue,
-    ballX: result.state.ball.position.x
-  });
-}
+const { state } = result;
+const red = state.tanks[0];
+const blue = state.tanks[1];
+const elapsed = Math.max(1 / PHYSICS_HZ, state.time);
 
-let traditionalGoals = 0;
-let neuralGoals = 0;
-for (const row of rows) {
-  const redTraditional = row.red === traditionalStrategy.name;
-  traditionalGoals += redTraditional ? row.redGoals : row.blueGoals;
-  neuralGoals += redTraditional ? row.blueGoals : row.redGoals;
-}
-
-console.log(`matches=${args.matches}`);
-console.log(`frames=${args.frames}`);
-console.log(`seed=${args.seed}`);
-if (args.input) {
-  console.log(`input=${args.input}`);
-}
-console.log(`traditionalGoals=${traditionalGoals}`);
-console.log(`neuralGoals=${neuralGoals}`);
-for (const [index, row] of rows.entries()) {
-  console.log(
-    `match=${index + 1} red=${row.red} blue=${row.blue} score=${row.redGoals}-${row.blueGoals} ballX=${row.ballX.toFixed(1)}`
-  );
-}
-
-function parseArgs(argv: string[]): { matches: number; frames: number; seed: number; input?: string } {
-  return {
-    matches: numberArg(argv, '--matches', 4),
-    frames: numberArg(argv, '--frames', 30 * 45),
-    seed: numberArg(argv, '--seed', 1),
-    input: stringArg(argv, '--input')
-  };
-}
-
-function numberArg(argv: string[], name: string, fallback: number): number {
-  const index = argv.indexOf(name);
-  if (index === -1 || index === argv.length - 1) {
-    return fallback;
-  }
-
-  const parsed = Number(argv[index + 1]);
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-function stringArg(argv: string[], name: string): string | undefined {
-  const index = argv.indexOf(name);
-  if (index === -1 || index === argv.length - 1) {
-    return undefined;
-  }
-  return argv[index + 1];
-}
-
-function createSeededInitialState(seed: number, match: number) {
-  const random = createSeededRandom(seed + match * 4099);
-  const state = createInitialState();
-  state.ball.position.x += (random() - 0.5) * FIELD.length * 0.12;
-  state.ball.position.y += (random() - 0.5) * FIELD.width * 0.22;
-  state.ball.velocity.x = (random() - 0.5) * 120;
-  state.ball.velocity.y = (random() - 0.5) * 120;
-  return state;
-}
-
-function createSeededRandom(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let value = state;
-    value = Math.imul(value ^ (value >>> 15), value | 1);
-    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
-    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
-  };
-}
+console.log(
+  JSON.stringify(
+    {
+      arenaMm: `${arenaConfig.fieldLength}x${arenaConfig.fieldWidth}`,
+      goalWidthMm: arenaConfig.leftGoal.width,
+      ballDiameterMm: arenaConfig.ballRadius * 2,
+      ballRollingFriction: arenaConfig.ballRollingFriction,
+      forwardSpeedMmPerSec: arenaConfig.redVehicle.forwardSpeed,
+      physicsHz: PHYSICS_HZ,
+      aiHz: AI_HZ,
+      frames: state.frame,
+      seconds: Number(state.time.toFixed(2)),
+      score: state.score,
+      redMotorDuty: Number(((red.telemetry.activeMotorSeconds / elapsed) * 100).toFixed(1)),
+      blueMotorDuty: Number(((blue.telemetry.activeMotorSeconds / elapsed) * 100).toFixed(1)),
+      redSwitches: red.telemetry.commandSwitches,
+      blueSwitches: blue.telemetry.commandSwitches,
+      tankCollisions: red.telemetry.opponentCollisions
+    },
+    null,
+    2
+  )
+);

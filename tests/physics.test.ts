@@ -1,496 +1,298 @@
 import { describe, expect, it } from 'vitest';
-import { FIELD, TEAM_SIZE, createInitialState } from '../src/game/model';
+import {
+  DEFAULT_ARENA_CONFIG,
+  DEFAULT_VEHICLE_CONFIG,
+  REFERENCE_TANK_CONVEX_PARTS,
+  REFERENCE_TANK_GEOMETRY,
+  REFERENCE_TANK_OUTER_HULL,
+  createInitialState,
+  estimateBallStopDistance,
+  type Vec2
+} from '../src/game/model';
 import { stepGame } from '../src/game/simulation';
-import { idleCommands } from '../src/game/strategy';
+import {
+  FORWARD,
+  REVERSE,
+  STOP,
+  TURN_LEFT,
+  TURN_RIGHT,
+  idleCommands
+} from '../src/game/strategy';
 
-const EXPECTED_NOSE_LENGTH = FIELD.tankWidth / 2;
+const DT = 1 / 60;
 
-describe('tank soccer physics', () => {
-  it('uses a standard rectangular field, one tank per team, and a large ball', () => {
-    expect(FIELD.length / FIELD.width).toBeCloseTo(105 / 68, 3);
-    expect(FIELD.ballRadius * 2).toBeCloseTo(FIELD.width / 10, 6);
-    expect(TEAM_SIZE).toBe(1);
-    expect(createInitialState().tanks).toHaveLength(TEAM_SIZE * 2);
+describe('3D-derived 2D tank geometry & parabolic soccer fork', () => {
+  it('matches exact millimeter dimensions from soccer_fork_assembly.blend', () => {
+    expect(REFERENCE_TANK_GEOMETRY.chassisWidth).toBeCloseTo(83.154, 3);
+    expect(REFERENCE_TANK_GEOMETRY.chassisLength).toBeCloseTo(86.203, 3);
+    expect(REFERENCE_TANK_GEOMETRY.totalLength).toBeCloseTo(117.319, 3);
+    expect(REFERENCE_TANK_GEOMETRY.forkHalfWidth * 2).toBeCloseTo(82.0, 3);
+    expect(REFERENCE_TANK_GEOMETRY.forkPocketCenterX).toBeCloseTo(51.6, 3);
+    expect(REFERENCE_TANK_GEOMETRY.forkTipFrontX).toBeCloseTo(73.6, 3);
   });
 
-  it('sets each square tank body side to 1.5 ball diameters with a V nose in front', () => {
-    const tank = createInitialState().tanks[0];
-    const expectedTankSide = FIELD.ballRadius * 2 * 1.5;
+  it('decomposes into strictly convex polygons with valid outward SAT winding and hull containment', () => {
+    expect(REFERENCE_TANK_CONVEX_PARTS.length).toBe(10);
 
-    expect(FIELD.tankLength).toBeCloseTo(expectedTankSide, 6);
-    expect(FIELD.tankWidth).toBeCloseTo(expectedTankSide, 6);
-    expect(tank.length).toBeCloseTo(expectedTankSide, 6);
-    expect(tank.width).toBeCloseTo(expectedTankSide, 6);
-    expect(tank.radius).toBeGreaterThan(expectedTankSide / 2);
-  });
+    for (let partIdx = 0; partIdx < REFERENCE_TANK_CONVEX_PARTS.length; partIdx += 1) {
+      const part = REFERENCE_TANK_CONVEX_PARTS[partIdx];
+      expect(part.length).toBeGreaterThanOrEqual(4);
 
-  it('reflects the ball from non-goal walls without leaving the field', () => {
-    const state = createInitialState();
-    state.ball.position.x = FIELD.length / 2;
-    state.ball.position.y = FIELD.ballRadius + 1;
-    state.ball.velocity.y = -420;
-
-    stepGame(state, idleCommands(), 1 / 30);
-
-    expect(state.ball.position.y).toBeGreaterThanOrEqual(FIELD.ballRadius);
-    expect(state.ball.velocity.y).toBeGreaterThan(0);
-  });
-
-  it('applies strong rolling friction to the ball', () => {
-    const state = createInitialState();
-    state.ball.velocity.x = 900;
-
-    for (let i = 0; i < 30; i += 1) {
-      stepGame(state, idleCommands(), 1 / 30);
+      for (let i = 0; i < part.length; i += 1) {
+        const a = part[i];
+        const b = part[(i + 1) % part.length];
+        const c = part[(i + 2) % part.length];
+        const e1x = b.x - a.x;
+        const e1y = b.y - a.y;
+        const e2x = c.x - b.x;
+        const e2y = c.y - b.y;
+        const cross = e1x * e2y - e1y * e2x;
+        expect(cross, `part ${partIdx} vertex ${i} convexity`).toBeGreaterThan(0);
+        expect(
+          pointInsideConvexPolygon(a, REFERENCE_TANK_OUTER_HULL),
+          `part ${partIdx} vertex ${i} inside outer hull`
+        ).toBe(true);
+      }
     }
-
-    expect(Math.abs(state.ball.velocity.x)).toBeLessThan(480);
   });
 
-  it('moves and rotates tanks through independent left and right track commands', () => {
-    const forward = createInitialState();
-    const turn = createInitialState();
-    const tankId = forward.tanks[0].id;
-
-    stepGame(forward, { [tankId]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-    stepGame(turn, { [tankId]: { leftTrack: -1, rightTrack: 1 } }, 1 / 30);
-
-    expect(forward.tanks[0].position.x).toBeGreaterThan(turn.tanks[0].position.x);
-    expect(Math.abs(turn.tanks[0].angle)).toBeGreaterThan(Math.abs(forward.tanks[0].angle));
-  });
-
-  it('reaches maximum forward speed within three frames after both tracks start', () => {
-    const state = createInitialState();
-    const tank = state.tanks[0];
-
-    for (let i = 0; i < 3; i += 1) {
-      stepGame(state, { [tank.id]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-    }
-
-    expect(Math.hypot(tank.velocity.x, tank.velocity.y)).toBeGreaterThanOrEqual(
-      tank.maxTrackSpeed * 0.95
-    );
-  });
-
-  it('turns clockwise when only the left track moves forward', () => {
-    const state = createInitialState();
-    const tank = state.tanks[0];
-
-    for (let i = 0; i < 3; i += 1) {
-      stepGame(state, { [tank.id]: { leftTrack: 1, rightTrack: 0 } }, 1 / 30);
-    }
-
-    expect(tank.angularVelocity).toBeGreaterThan(0);
-    expect(tank.angle).toBeGreaterThan(0);
-  });
-
-  it('follows a tank-width turn radius when one track moves and the other is stopped', () => {
-    const state = createInitialState();
-    const tank = state.tanks[0];
-
-    for (let i = 0; i < 6; i += 1) {
-      stepGame(state, { [tank.id]: { leftTrack: 1, rightTrack: 0 } }, 1 / 30);
-    }
-
-    const speed = Math.hypot(tank.velocity.x, tank.velocity.y);
-    const turnRadius = speed / Math.abs(tank.angularVelocity);
-
-    expect(turnRadius).toBeGreaterThanOrEqual(tank.width * 0.9);
-    expect(turnRadius).toBeLessThanOrEqual(tank.width * 1.1);
-  });
-
-  it('brakes idle tanks to a near-immediate stop', () => {
-    const state = createInitialState();
-    const tank = state.tanks[0];
-    tank.position = { x: FIELD.length / 2, y: FIELD.width / 2 - 160 };
-    tank.velocity = { x: tank.maxTrackSpeed, y: 0 };
-    tank.angularVelocity = tank.maxTrackSpeed * 2 / tank.trackWidth;
-    state.ball.position = { x: FIELD.length / 2, y: FIELD.width / 2 + 120 };
-    state.tanks[1].position = { x: FIELD.length - 160, y: FIELD.width - 120 };
-    const startX = tank.position.x;
-
-    for (let i = 0; i < 3; i += 1) {
-      stepGame(state, idleCommands(), 1 / 30);
-    }
-
-    expect(Math.hypot(tank.velocity.x, tank.velocity.y)).toBeLessThanOrEqual(4);
-    expect(Math.abs(tank.angularVelocity)).toBeLessThanOrEqual(0.1);
-    expect(tank.position.x - startX).toBeLessThanOrEqual(12);
-  });
-
-  it('brakes residual rotation quickly when tracks are active but not reinforcing the turn', () => {
-    const state = createInitialState();
-    const tank = state.tanks[0];
-    tank.position = { x: FIELD.length / 2, y: FIELD.width / 2 - 160 };
-    tank.angularVelocity = tank.maxTrackSpeed * 2 / tank.trackWidth;
-    state.ball.position = { x: FIELD.length / 2, y: FIELD.width / 2 + 120 };
-
-    for (let i = 0; i < 3; i += 1) {
-      stepGame(state, { [tank.id]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-    }
-
-    expect(Math.abs(tank.angularVelocity)).toBeLessThanOrEqual(0.1);
-  });
-
-  it('spends tank stamina per moving track and restores it while resting', () => {
-    const state = createInitialState();
-    const tank = state.tanks[0];
-    const start = tank.stamina;
-
-    for (let i = 0; i < 60; i += 1) {
-      stepGame(state, { [tank.id]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-    }
-
-    const afterDriving = tank.stamina;
-    expect(afterDriving).toBeLessThan(start);
-    expect(afterDriving).toBeGreaterThanOrEqual(0);
-
-    for (let i = 0; i < 120; i += 1) {
-      stepGame(state, idleCommands(), 1 / 30);
-    }
-
-    expect(tank.stamina).toBeGreaterThan(afterDriving);
-    expect(tank.stamina).toBeLessThanOrEqual(tank.maxStamina);
-  });
-
-  it('spends stamina twice as fast when both tracks run instead of one', () => {
-    const oneTrack = createInitialState();
-    const twoTracks = createInitialState();
-    const oneTank = oneTrack.tanks[0];
-    const twoTank = twoTracks.tanks[0];
-
-    for (let i = 0; i < 30; i += 1) {
-      stepGame(oneTrack, { [oneTank.id]: { leftTrack: 1, rightTrack: 0 } }, 1 / 30);
-      stepGame(twoTracks, { [twoTank.id]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-    }
-
-    const oneTrackSpent = oneTank.maxStamina - oneTank.stamina;
-    const twoTrackSpent = twoTank.maxStamina - twoTank.stamina;
-
-    expect(oneTrackSpent).toBeCloseTo(FIELD.tankStaminaDrainPerTrackSecond, 6);
-    expect(twoTrackSpent).toBeCloseTo(oneTrackSpent * 2, 6);
-  });
-
-  it('scales track output below half stamina and never drains linearly to zero', () => {
-    const halfPower = createInitialState();
-    const fullPower = createInitialState();
-    const depleted = createInitialState();
-    const halfTank = halfPower.tanks[0];
-    const fullTank = fullPower.tanks[0];
-    const depletedTank = depleted.tanks[0];
-
-    halfTank.stamina = halfTank.maxStamina * 0.25;
-    halfTank.maxTrackSpeed = 200;
-    fullTank.stamina = fullTank.maxStamina * 0.5;
-    depletedTank.stamina = 0;
-
-    stepGame(halfPower, { [halfTank.id]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-
-    expect(Math.hypot(halfTank.velocity.x, halfTank.velocity.y)).toBeCloseTo(
-      halfTank.maxTrackSpeed * 0.5,
-      6
-    );
-
-    for (let i = 0; i < 3; i += 1) {
-      stepGame(fullPower, { [fullTank.id]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-      stepGame(depleted, { [depletedTank.id]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-    }
-
-    expect(Math.hypot(fullTank.velocity.x, fullTank.velocity.y)).toBeGreaterThanOrEqual(
-      fullTank.maxTrackSpeed * 0.95
-    );
-    expect(Math.hypot(depletedTank.velocity.x, depletedTank.velocity.y)).toBe(0);
-
-    for (let i = 0; i < 30 * 30; i += 1) {
-      stepGame(halfPower, { [halfTank.id]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-    }
-
-    expect(halfTank.stamina).toBeGreaterThan(0);
-  });
-
-  it('supports about a half-time active duty cycle for two running tracks', () => {
-    const state = createInitialState();
-    const tank = state.tanks[0];
-
-    for (let i = 0; i < 150; i += 1) {
-      stepGame(state, { [tank.id]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-    }
-
-    expect(tank.stamina).toBeGreaterThan(0);
-    expect(tank.stamina).toBeLessThan(25);
-
-    for (let i = 0; i < 150; i += 1) {
-      stepGame(state, idleCommands(), 1 / 30);
-    }
-
-    expect(tank.stamina).toBeGreaterThanOrEqual(tank.maxStamina - 1);
-  });
-
-  it('lets a powered tank push a resting tank through collision impulses', () => {
-    const state = createInitialState();
-    const mover = state.tanks[0];
-    const pushed = state.tanks[1];
-    mover.position = { x: 260, y: FIELD.width / 2 };
-    mover.angle = 0;
-    pushed.position = {
-      x: mover.position.x + FIELD.tankLength + EXPECTED_NOSE_LENGTH * 2 - 8,
-      y: FIELD.width / 2
-    };
-    pushed.angle = Math.PI;
-    const before = pushed.position.x;
-
-    for (let i = 0; i < 36; i += 1) {
-      stepGame(state, { [mover.id]: { leftTrack: 1, rightTrack: 1 } }, 1 / 30);
-    }
-
-    expect(pushed.position.x).toBeGreaterThan(before + 10);
-  });
-
-  it('collides with the V nose triangles beyond the original square front', () => {
+  it('preserves a true concave pocket inside the parabolic fork mouth', () => {
     const state = createInitialState();
     const tank = state.tanks[0];
     tank.position = { x: 300, y: 300 };
     tank.angle = 0;
-    tank.velocity = { x: 0, y: 0 };
 
-    const localBall = {
-      x: FIELD.tankLength / 2 + EXPECTED_NOSE_LENGTH - 8,
-      y: -FIELD.tankWidth / 2 + 8
-    };
-    state.ball.position = localPointToWorld(tank.position, tank.angle, localBall);
+    // Ball of radius 20 mm centered at localX = 72.5, localY = 0 sits inside the open
+    // crescent mouth (pocket floor is at 51.6 mm -> 72.5 - 20 = 52.5 > 51.6; tips are at |y| ~ 39.2)
+    state.ball.position = { x: 300 + 72.5, y: 300 };
     state.ball.velocity = { x: 0, y: 0 };
-    state.tanks[1].position = { x: FIELD.length - 140, y: FIELD.width - 120 };
     const before = { ...state.ball.position };
 
-    stepGame(state, idleCommands(), 1 / 30);
+    stepGame(state, idleCommands(), DT);
 
-    expect(distance(state.ball.position, before)).toBeGreaterThan(2);
-    expect(distanceFromTankBody(tank, state.ball.position)).toBeGreaterThanOrEqual(
-      state.ball.radius - 0.01
-    );
+    expect(Math.hypot(state.ball.position.x - before.x, state.ball.position.y - before.y)).toBeLessThan(1e-4);
   });
 
-  it('leaves the open center of the V nose as a real concave mouth', () => {
-    const state = createInitialState();
-    const tank = state.tanks[0];
-    tank.position = { x: 300, y: 300 };
-    tank.angle = 0;
-    tank.velocity = { x: 0, y: 0 };
+  it('cradles and centers an off-axis ball when pushing forward with the parabolic fork', () => {
+    const state = createInitialState({
+      fieldLength: 1200,
+      fieldWidth: 700
+    });
+    const red = state.tanks[0];
+    state.tanks[1].position = { x: 1080, y: 600 }; // move blue out of the lane
 
-    const localBall = {
-      x: FIELD.tankLength / 2 + EXPECTED_NOSE_LENGTH,
-      y: 0
-    };
-    state.ball.position = localPointToWorld(tank.position, tank.angle, localBall);
+    red.position = { x: 250, y: 350 };
+    red.angle = 0;
+    // Place ball 16 mm off-center inside the fork capture width
+    state.ball.position = { x: 250 + 74, y: 350 + 16 };
     state.ball.velocity = { x: 0, y: 0 };
-    state.tanks[1].position = { x: FIELD.length - 140, y: FIELD.width - 120 };
-    const before = { ...state.ball.position };
 
-    stepGame(state, idleCommands(), 1 / 30);
-
-    expect(distance(state.ball.position, before)).toBeLessThan(0.01);
-  });
-
-  it('keeps rotated V tank vertices inside the walls', () => {
-    const state = createInitialState();
-    const tank = state.tanks[0];
-    tank.position = { x: FIELD.tankRadius + 1, y: FIELD.tankRadius + 1 };
-    tank.angle = Math.PI / 4;
-
-    stepGame(state, idleCommands(), 1 / 30);
-
-    for (const vertex of tankBodyVertices(tank)) {
-      expect(vertex.x).toBeGreaterThanOrEqual(-0.01);
-      expect(vertex.x).toBeLessThanOrEqual(FIELD.length + 0.01);
-      expect(vertex.y).toBeGreaterThanOrEqual(-0.01);
-      expect(vertex.y).toBeLessThanOrEqual(FIELD.width + 0.01);
+    for (let i = 0; i < 90; i += 1) {
+      stepGame(state, { [red.id]: FORWARD }, DT);
     }
+
+    // Ball should be carried forward and funneled closer to the fork centerline (|dy| < 16 mm)
+    expect(state.ball.position.x).toBeGreaterThan(360);
+    expect(Math.abs(state.ball.position.y - red.position.y)).toBeLessThan(12);
   });
 
-  it('separates tank V nose overlaps using rendered V geometry', () => {
+  it('separates overlapping tank forks cleanly without residual intersection', () => {
     const state = createInitialState();
     const a = state.tanks[0];
     const b = state.tanks[1];
-    a.position = { x: 300, y: 300 };
+    a.position = { x: 400, y: 300 };
     a.angle = 0;
-    a.velocity = { x: 0, y: 0 };
-    b.position = { x: 300 + FIELD.tankLength + EXPECTED_NOSE_LENGTH * 2 - 20, y: 300 };
+    b.position = { x: 400 + REFERENCE_TANK_GEOMETRY.forkTipFrontX * 2 - 14, y: 306 };
     b.angle = Math.PI;
-    b.velocity = { x: 0, y: 0 };
 
-    stepGame(state, idleCommands(), 1 / 30);
+    stepGame(state, idleCommands(), DT);
 
-    expect(tankBodiesOverlap(a, b)).toBe(false);
-  });
-
-  it('resolves corner squeezing without leaving the ball overlapped with either tank', () => {
-    const state = createInitialState();
-    state.ball.position = {
-      x: FIELD.length - FIELD.ballRadius,
-      y: FIELD.ballRadius
-    };
-    state.ball.velocity = { x: 0, y: 0 };
-
-    state.tanks[0].position = {
-      x: FIELD.length - FIELD.ballRadius - FIELD.tankLength - 12,
-      y: FIELD.ballRadius + 12
-    };
-    state.tanks[0].angle = 0;
-    state.tanks[1].position = {
-      x: FIELD.length - FIELD.ballRadius - FIELD.tankLength - 4,
-      y: FIELD.ballRadius + FIELD.tankWidth + 14
-    };
-    state.tanks[1].angle = -Math.PI / 3;
-
-    let worstSeparation = Number.POSITIVE_INFINITY;
-    let worstFrame = -1;
-
-    for (let i = 0; i < 90; i += 1) {
-      stepGame(state, {
-        [state.tanks[0].id]: { leftTrack: 1, rightTrack: 1 },
-        [state.tanks[1].id]: { leftTrack: 1, rightTrack: 1 }
-      }, 1 / 30);
-
-      for (const tank of state.tanks) {
-        const separation = distanceFromTankBody(tank, state.ball.position) - state.ball.radius;
-        if (separation < worstSeparation) {
-          worstSeparation = separation;
-          worstFrame = state.frame;
-        }
-      }
-    }
-
-    for (const tank of state.tanks) {
-      const separation = distanceFromTankBody(tank, state.ball.position);
-      expect(separation).toBeGreaterThanOrEqual(state.ball.radius - 0.01);
-    }
-    expect(worstSeparation, `worst frame ${worstFrame}`).toBeGreaterThanOrEqual(-0.01);
-  });
-
-  it('counts a goal only through the central goal mouth and resets kickoff', () => {
-    const state = createInitialState();
-    state.ball.position.x = FIELD.ballRadius + 2;
-    state.ball.position.y = FIELD.width / 2;
-    state.ball.velocity.x = -600;
-
-    stepGame(state, idleCommands(), 1 / 30);
-
-    expect(state.score.blue).toBe(1);
-    expect(state.ball.position.x).toBeCloseTo(FIELD.length / 2, 6);
-    expect(state.ball.position.y).toBeCloseTo(FIELD.width / 2, 6);
+    expect(tankPartsOverlap(a, b)).toBe(false);
+    expect(a.telemetry.opponentCollisions).toBe(1);
+    expect(b.telemetry.opponentCollisions).toBe(1);
   });
 });
 
-function localPointToWorld(center: { x: number; y: number }, angle: number, point: { x: number; y: number }) {
+describe('PetTank real-world kinematics, latency, and configurable arena goals', () => {
+  it('maintains full calibrated speed indefinitely with no virtual battery throttling', () => {
+    expect(DEFAULT_VEHICLE_CONFIG.forwardSpeed).toBeGreaterThanOrEqual(160);
+    const state = createInitialState({
+      fieldLength: 3000,
+      redVehicle: { forwardSpeed: 180 }
+    });
+    const red = state.tanks[0];
+    red.position = { x: 150, y: 300 };
+    state.ball.position = { x: 2850, y: 550 };
+
+    // Drive forward continuously for 12 seconds (720 frames @ 60 Hz)
+    for (let i = 0; i < 720; i += 1) {
+      stepGame(state, { [red.id]: FORWARD }, DT);
+    }
+
+    expect(Math.hypot(red.velocity.x, red.velocity.y)).toBeCloseTo(180, 1);
+    expect(red.telemetry.activeMotorSeconds).toBeCloseTo(12, 2);
+  });
+
+  it('models high-drag plush velvet turf vs low-friction hard floor accurately', () => {
+    expect(DEFAULT_ARENA_CONFIG.ballRollingFriction).toBeGreaterThanOrEqual(100);
+
+    // 1) Default plush velvet turf: a 220 mm/s ping-pong ball decelerates rapidly (< 105 mm roll)
+    const plushState = createInitialState();
+    plushState.tanks = [];
+    plushState.ball.position = { x: 300, y: 375 };
+    plushState.ball.velocity = { x: 220, y: 0 };
+    for (let i = 0; i < 180; i += 1) {
+      stepGame(plushState, {}, DT);
+    }
+    const plushRoll = plushState.ball.position.x - 300;
+    const predictedPlush = estimateBallStopDistance(
+      220,
+      plushState.config.ballRollingFriction,
+      plushState.config.ballDampingPerSecond
+    );
+    expect(plushState.ball.velocity.x).toBe(0);
+    expect(plushRoll).toBeGreaterThan(55);
+    expect(plushRoll).toBeLessThan(105);
+    expect(Math.abs(plushRoll - predictedPlush)).toBeLessThan(6);
+
+    // 2) Low-friction hard floor: same 220 mm/s ping-pong ball glides > 3x further (> 260 mm)
+    const slickState = createInitialState({
+      ballRollingFriction: 22,
+      ballDampingPerSecond: 0.36
+    });
+    slickState.tanks = [];
+    slickState.ball.position = { x: 300, y: 375 };
+    slickState.ball.velocity = { x: 220, y: 0 };
+    for (let i = 0; i < 360; i += 1) {
+      stepGame(slickState, {}, DT);
+    }
+    const slickRoll = slickState.ball.position.x - 300;
+    expect(slickRoll).toBeGreaterThan(plushRoll * 3);
+    expect(slickRoll).toBeGreaterThan(260);
+  });
+
+  it('rotates around the forward-offset skid-steer pivot center during in-place turns', () => {
+    const pivotOffset = 13.8;
+    const state = createInitialState({
+      redVehicle: { pivotForwardOffset: pivotOffset, turnRate: 1.0 }
+    });
+    const red = state.tanks[0];
+    red.position = { x: 450, y: 300 };
+    red.angle = 0;
+    state.ball.position = { x: 150, y: 150 };
+
+    const initialPivotWorld = {
+      x: red.position.x + Math.cos(red.angle) * pivotOffset,
+      y: red.position.y + Math.sin(red.angle) * pivotOffset
+    };
+
+    for (let i = 0; i < 48; i += 1) {
+      stepGame(state, { [red.id]: TURN_RIGHT }, DT);
+    }
+    expect(red.angle).toBeGreaterThan(0.5);
+
+    const afterRightPivotWorld = {
+      x: red.position.x + Math.cos(red.angle) * pivotOffset,
+      y: red.position.y + Math.sin(red.angle) * pivotOffset
+    };
+    const pivotDrift = Math.hypot(
+      afterRightPivotWorld.x - initialPivotWorld.x,
+      afterRightPivotWorld.y - initialPivotWorld.y
+    );
+    // While chassis origin moved significantly, the forward pivot stayed within ~1 mm!
+    expect(Math.hypot(red.position.x - 450, red.position.y - 300)).toBeGreaterThan(6);
+    expect(pivotDrift).toBeLessThan(1.5);
+
+    // TURN_LEFT reverses angular velocity
+    for (let i = 0; i < 30; i += 1) {
+      stepGame(state, { [red.id]: TURN_LEFT }, DT);
+    }
+    expect(red.angularVelocity).toBeLessThan(-0.8);
+
+    // STOP coasts to rest smoothly
+    for (let i = 0; i < 20; i += 1) {
+      stepGame(state, { [red.id]: STOP }, DT);
+    }
+    expect(Math.abs(red.angularVelocity)).toBe(0);
+    expect(Math.hypot(red.velocity.x, red.velocity.y)).toBe(0);
+  });
+
+  it('models pipeline command latency frames accurately', () => {
+    const state = createInitialState({
+      redVehicle: { commandLatencyFrames: 2 }
+    });
+    const red = state.tanks[0];
+    const startX = red.position.x;
+
+    stepGame(state, { [red.id]: REVERSE }, DT);
+    expect(red.position.x).toBe(startX);
+    stepGame(state, { [red.id]: REVERSE }, DT);
+    expect(red.position.x).toBe(startX);
+    stepGame(state, { [red.id]: REVERSE }, DT);
+    expect(red.position.x).toBeLessThan(startX);
+  });
+
+  it('scores only inside shifted/custom goal mouths and bounces off shifted end walls', () => {
+    // Off-center right goal at Y = 170 mm (width = 140 mm -> [100, 240]) on a 1000 x 650 field
+    const state = createInitialState({
+      fieldLength: 1000,
+      fieldWidth: 650,
+      rightGoal: { centerY: 170, width: 140, depth: 45 }
+    });
+
+    // 1) Shot aimed at field midpoint Y = 325 mm (outside the shifted goal!) must bounce off wall
+    state.ball.position = { x: 1000 - state.ball.radius - 2, y: 325 };
+    state.ball.velocity = { x: 240, y: 0 };
+    stepGame(state, idleCommands(), DT);
+    expect(state.score.red).toBe(0);
+    expect(state.ball.velocity.x).toBeLessThan(0);
+
+    // 2) Shot aimed into the shifted goal center Y = 170 mm must cross x = 1000 and score for Red
+    state.ball.position = { x: 996, y: 170 };
+    state.ball.velocity = { x: 260, y: 0 };
+    stepGame(state, idleCommands(), DT);
+    expect(state.score.red).toBe(1);
+  });
+});
+
+function localToWorld(origin: Vec2, angle: number, local: Vec2): Vec2 {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
   return {
-    x: center.x + Math.cos(angle) * point.x - Math.sin(angle) * point.y,
-    y: center.y + Math.sin(angle) * point.x + Math.cos(angle) * point.y
+    x: origin.x + c * local.x - s * local.y,
+    y: origin.y + s * local.x + c * local.y
   };
 }
 
-function worldToLocal(tank: { position: { x: number; y: number }; angle: number }, point: { x: number; y: number }) {
-  const dx = point.x - tank.position.x;
-  const dy = point.y - tank.position.y;
-  return {
-    x: Math.cos(tank.angle) * dx + Math.sin(tank.angle) * dy,
-    y: -Math.sin(tank.angle) * dx + Math.cos(tank.angle) * dy
-  };
-}
-
-function tankLocalParts() {
-  const halfLength = FIELD.tankLength / 2;
-  const halfWidth = FIELD.tankWidth / 2;
-  const nose = EXPECTED_NOSE_LENGTH;
-  return [
-    [
-      { x: -halfLength, y: -halfWidth },
-      { x: halfLength, y: -halfWidth },
-      { x: halfLength, y: halfWidth },
-      { x: -halfLength, y: halfWidth }
-    ],
-    [
-      { x: halfLength, y: -halfWidth },
-      { x: halfLength + nose, y: -halfWidth },
-      { x: halfLength, y: 0 }
-    ],
-    [
-      { x: halfLength, y: 0 },
-      { x: halfLength + nose, y: halfWidth },
-      { x: halfLength, y: halfWidth }
-    ]
-  ];
-}
-
-function tankBodyVertices(tank: { position: { x: number; y: number }; angle: number }) {
-  const halfLength = FIELD.tankLength / 2;
-  const halfWidth = FIELD.tankWidth / 2;
-  const nose = EXPECTED_NOSE_LENGTH;
-  return [
-    localPointToWorld(tank.position, tank.angle, { x: -halfLength, y: -halfWidth }),
-    localPointToWorld(tank.position, tank.angle, { x: halfLength, y: -halfWidth }),
-    localPointToWorld(tank.position, tank.angle, { x: halfLength + nose, y: -halfWidth }),
-    localPointToWorld(tank.position, tank.angle, { x: halfLength, y: 0 }),
-    localPointToWorld(tank.position, tank.angle, { x: halfLength + nose, y: halfWidth }),
-    localPointToWorld(tank.position, tank.angle, { x: halfLength, y: halfWidth }),
-    localPointToWorld(tank.position, tank.angle, { x: -halfLength, y: halfWidth })
-  ];
-}
-
-function tankWorldParts(tank: { position: { x: number; y: number }; angle: number }) {
-  return tankLocalParts().map((part) =>
-    part.map((point) => localPointToWorld(tank.position, tank.angle, point))
-  );
-}
-
-function distanceFromTankBody(
-  tank: { position: { x: number; y: number }; angle: number },
-  point: { x: number; y: number }
-) {
-  const local = worldToLocal(tank, point);
-  if (tankLocalParts().some((part) => pointInConvexPolygon(local, part))) {
-    return 0;
-  }
-
-  let best = Number.POSITIVE_INFINITY;
-  for (const part of tankLocalParts()) {
-    for (let index = 0; index < part.length; index += 1) {
-      const a = part[index];
-      const b = part[(index + 1) % part.length];
-      best = Math.min(best, distanceToSegment(local, a, b));
+function pointInsideConvexPolygon(point: Vec2, polygon: readonly Vec2[]): boolean {
+  for (let i = 0; i < polygon.length; i += 1) {
+    const start = polygon[i];
+    const end = polygon[(i + 1) % polygon.length];
+    const edgeX = end.x - start.x;
+    const edgeY = end.y - start.y;
+    const outwardX = edgeY;
+    const outwardY = -edgeX;
+    if ((point.x - start.x) * outwardX + (point.y - start.y) * outwardY > 1e-3) {
+      return false;
     }
   }
-  return best;
+  return true;
 }
 
-function pointInConvexPolygon(point: { x: number; y: number }, polygon: Array<{ x: number; y: number }>) {
-  return polygon.every((start, index) => {
-    const end = polygon[(index + 1) % polygon.length];
-    const edge = { x: end.x - start.x, y: end.y - start.y };
-    const outward = { x: edge.y, y: -edge.x };
-    return (point.x - start.x) * outward.x + (point.y - start.y) * outward.y <= 0.01;
-  });
-}
+function tankPartsOverlap(
+  a: { position: Vec2; angle: number },
+  b: { position: Vec2; angle: number }
+): boolean {
+  const partsA = REFERENCE_TANK_CONVEX_PARTS.map((p) =>
+    p.map((pt) => localToWorld(a.position, a.angle, pt))
+  );
+  const partsB = REFERENCE_TANK_CONVEX_PARTS.map((p) =>
+    p.map((pt) => localToWorld(b.position, b.angle, pt))
+  );
 
-function distanceToSegment(
-  point: { x: number; y: number },
-  start: { x: number; y: number },
-  end: { x: number; y: number }
-) {
-  const dx = end.x - start.x;
-  const dy = end.y - start.y;
-  const lengthSquared = dx * dx + dy * dy || 1;
-  const t = Math.max(0, Math.min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared));
-  const closest = { x: start.x + dx * t, y: start.y + dy * t };
-  return distance(point, closest);
-}
-
-function tankBodiesOverlap(
-  a: { position: { x: number; y: number }; angle: number },
-  b: { position: { x: number; y: number }; angle: number }
-) {
-  for (const partA of tankWorldParts(a)) {
-    for (const partB of tankWorldParts(b)) {
-      if (convexPolygonsOverlap(partA, partB)) {
+  for (const pa of partsA) {
+    for (const pb of partsB) {
+      if (convexPolygonsOverlap(pa, pb)) {
         return true;
       }
     }
@@ -498,41 +300,34 @@ function tankBodiesOverlap(
   return false;
 }
 
-function convexPolygonsOverlap(
-  a: Array<{ x: number; y: number }>,
-  b: Array<{ x: number; y: number }>
-) {
-  const axes = [...polygonAxes(a), ...polygonAxes(b)];
-  for (const axis of axes) {
-    const projectedA = projectPoints(a, axis);
-    const projectedB = projectPoints(b, axis);
-    if (projectedA.max <= projectedB.min + 0.01 || projectedB.max <= projectedA.min + 0.01) {
+function convexPolygonsOverlap(a: readonly Vec2[], b: readonly Vec2[]): boolean {
+  const all = [
+    ...a.map((p, i) => ({ a: p, b: a[(i + 1) % a.length] })),
+    ...b.map((p, i) => ({ a: p, b: b[(i + 1) % b.length] }))
+  ];
+  for (const edge of all) {
+    const ex = edge.b.x - edge.a.x;
+    const ey = edge.b.y - edge.a.y;
+    const len = Math.hypot(ex, ey) || 1;
+    const ax = ey / len;
+    const ay = -ex / len;
+    let minA = Infinity;
+    let maxA = -Infinity;
+    for (const p of a) {
+      const v = p.x * ax + p.y * ay;
+      minA = Math.min(minA, v);
+      maxA = Math.max(maxA, v);
+    }
+    let minB = Infinity;
+    let maxB = -Infinity;
+    for (const p of b) {
+      const v = p.x * ax + p.y * ay;
+      minB = Math.min(minB, v);
+      maxB = Math.max(maxB, v);
+    }
+    if (maxA <= minB + 0.02 || maxB <= minA + 0.02) {
       return false;
     }
   }
   return true;
-}
-
-function polygonAxes(points: Array<{ x: number; y: number }>) {
-  return points.map((start, index) => {
-    const end = points[(index + 1) % points.length];
-    const edge = { x: end.x - start.x, y: end.y - start.y };
-    const length = Math.hypot(edge.x, edge.y) || 1;
-    return { x: edge.y / length, y: -edge.x / length };
-  });
-}
-
-function projectPoints(points: Array<{ x: number; y: number }>, axis: { x: number; y: number }) {
-  let min = Number.POSITIVE_INFINITY;
-  let max = Number.NEGATIVE_INFINITY;
-  for (const point of points) {
-    const value = point.x * axis.x + point.y * axis.y;
-    min = Math.min(min, value);
-    max = Math.max(max, value);
-  }
-  return { min, max };
-}
-
-function distance(a: { x: number; y: number }, b: { x: number; y: number }) {
-  return Math.hypot(a.x - b.x, a.y - b.y);
 }

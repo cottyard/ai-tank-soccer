@@ -20,7 +20,9 @@ body {
   overflow: hidden;
 }
 
-button {
+button,
+input,
+select {
   font: inherit;
 }
 
@@ -74,7 +76,6 @@ button {
   align-items: center;
   gap: 12px;
   font-weight: 800;
-  letter-spacing: 0;
 }
 
 .score {
@@ -105,7 +106,7 @@ button {
 
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 310px;
+  grid-template-columns: minmax(0, 1fr) 330px;
   height: 100%;
   min-height: 0;
   overflow: hidden;
@@ -143,7 +144,7 @@ button {
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.13);
   color: #dbeafe;
-  background: rgba(15, 23, 42, 0.72);
+  background: rgba(15, 23, 42, 0.76);
   backdrop-filter: blur(10px);
   font-size: 12px;
   font-weight: 650;
@@ -155,12 +156,12 @@ button {
 }
 
 .side-panel {
-  display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr);
-  gap: 18px;
-  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px 18px;
   border-left: 1px solid rgba(148, 163, 184, 0.22);
-  background: rgba(8, 13, 24, 0.72);
+  background: rgba(8, 13, 24, 0.76);
   min-height: 0;
   overflow: auto;
 }
@@ -185,7 +186,7 @@ button {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-height: 38px;
+  min-height: 36px;
   padding: 0 10px;
   border: 1px solid rgba(148, 163, 184, 0.28);
   border-radius: 8px;
@@ -212,18 +213,14 @@ button {
   height: 17px;
 }
 
-.learning-actions {
-  display: grid;
-  gap: 8px;
-  margin-top: 12px;
-}
-
 .wide-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-height: 36px;
+  width: 100%;
+  min-height: 34px;
+  margin-top: 8px;
   padding: 0 10px;
   border: 1px solid rgba(148, 163, 184, 0.28);
   border-radius: 8px;
@@ -231,13 +228,7 @@ button {
   background: rgba(30, 41, 59, 0.82);
   cursor: pointer;
   font-size: 12px;
-  font-weight: 800;
-}
-
-.wide-button.learn {
-  border-color: rgba(45, 212, 191, 0.42);
-  color: #ccfbf1;
-  background: rgba(15, 118, 110, 0.42);
+  font-weight: 750;
 }
 
 .wide-button:hover {
@@ -245,31 +236,10 @@ button {
   background: rgba(51, 65, 85, 0.94);
 }
 
-.wide-button:disabled,
-.icon-button:disabled {
-  cursor: wait;
-  opacity: 0.56;
-}
-
-.wide-button.learn:hover {
-  background: rgba(13, 148, 136, 0.55);
-}
-
-.wide-button svg {
-  width: 15px;
-  height: 15px;
-}
-
-.split-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
 .toggle-row {
   display: grid;
-  gap: 10px;
-  margin-top: 12px;
+  gap: 8px;
+  margin-top: 10px;
 }
 
 .toggle {
@@ -278,13 +248,13 @@ button {
   justify-content: space-between;
   gap: 12px;
   color: #cbd5e1;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 650;
 }
 
 .toggle input {
-  width: 42px;
-  height: 22px;
+  width: 40px;
+  height: 21px;
   appearance: none;
   border-radius: 999px;
   background: #334155;
@@ -296,7 +266,7 @@ button {
 .toggle input::after {
   content: "";
   position: absolute;
-  top: 3px;
+  top: 2.5px;
   left: 3px;
   width: 14px;
   height: 14px;
@@ -310,17 +280,17 @@ button {
 }
 
 .toggle input:checked::after {
-  transform: translateX(20px);
+  transform: translateX(18px);
 }
 
 .control-stack {
   display: grid;
-  gap: 11px;
+  gap: 10px;
 }
 
 .team-mode {
   display: grid;
-  grid-template-columns: 56px minmax(0, 1fr);
+  grid-template-columns: 52px minmax(0, 1fr);
   align-items: center;
   gap: 10px;
 }
@@ -340,26 +310,20 @@ button {
 
 .control-select {
   min-width: 0;
-  height: 34px;
+  height: 33px;
   padding: 0 10px;
   border: 1px solid rgba(148, 163, 184, 0.28);
   border-radius: 8px;
   color: #e5edf7;
   background: rgba(30, 41, 59, 0.82);
-  font: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 650;
-}
-
-.control-select:focus {
-  outline: 2px solid rgba(96, 165, 250, 0.5);
-  outline-offset: 2px;
 }
 
 .manual-keys {
   display: grid;
-  gap: 7px;
-  padding-top: 4px;
+  gap: 6px;
+  padding-top: 2px;
 }
 
 .key-row {
@@ -367,13 +331,11 @@ button {
   grid-template-columns: 42px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
-  min-width: 0;
-  padding-top: 8px;
+  padding-top: 7px;
   border-top: 1px solid rgba(148, 163, 184, 0.14);
   color: #aebbd0;
   font-size: 12px;
-  font-weight: 700;
-  white-space: nowrap;
+  font-weight: 650;
 }
 
 .key-row.red > span:first-child {
@@ -396,21 +358,49 @@ kbd {
   border-radius: 5px;
   color: #f8fafc;
   background: rgba(15, 23, 42, 0.82);
-  font-family: inherit;
   font-size: 11px;
   font-weight: 800;
   line-height: 1;
 }
 
+.param-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.param-field {
+  display: grid;
+  gap: 4px;
+}
+
+.param-field span {
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.param-field input {
+  width: 100%;
+  height: 31px;
+  padding: 0 8px;
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  border-radius: 7px;
+  color: #f8fafc;
+  background: rgba(15, 23, 42, 0.78);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
 .metrics {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  gap: 8px 10px;
 }
 
 .metric {
   min-width: 0;
-  padding: 10px 0;
+  padding: 8px 0 4px;
   border-top: 1px solid rgba(148, 163, 184, 0.18);
 }
 
@@ -419,26 +409,26 @@ kbd {
   color: #94a3b8;
   font-size: 11px;
   font-weight: 750;
-  margin-bottom: 4px;
+  margin-bottom: 3px;
 }
 
 .metric-value {
   color: #f8fafc;
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 800;
 }
 
 .log {
-  min-height: 0;
+  min-height: 90px;
   overflow: auto;
   padding-right: 4px;
   color: #cbd5e1;
   font-size: 12px;
-  line-height: 1.55;
+  line-height: 1.5;
 }
 
 .log-entry {
-  padding: 8px 0;
+  padding: 7px 0;
   border-top: 1px solid rgba(148, 163, 184, 0.14);
 }
 

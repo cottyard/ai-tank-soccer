@@ -1,7 +1,10 @@
 import {
-  FIELD,
+  REFERENCE_TANK_CONVEX_PARTS,
+  REFERENCE_TANK_OUTER_HULL,
+  type ArenaConfig,
   type Ball,
   type GameState,
+  type GoalSpec,
   type Tank,
   type Vec2,
   goalTeamForSide,
@@ -11,47 +14,47 @@ import {
 import { type CommandMap, type TankCommand, sanitizeCommand } from './strategy';
 
 const EPSILON = 0.0001;
-const COLLISION_ITERATIONS = 16;
+const COLLISION_ITERATIONS = 14;
 const POSITION_SLOP = 0.005;
-const TANK_TANK_RESTITUTION = 0.04;
-const TANK_BALL_RESTITUTION = 0.18;
-const TANK_WALL_RESTITUTION = 0.08;
-const BALL_WALL_RESTITUTION = FIELD.wallRestitution;
-const TANK_IDLE_ANGULAR_FRICTION = 60;
-const TANK_DRIVE_ACCELERATION = 3600;
-const TANK_LATERAL_GRIP_ACCELERATION = 3600;
-const TANK_TRACK_ANGULAR_ACCELERATION = 90;
-const FULL_POWER_STAMINA_RATIO = 0.5;
-
-/**
- * The collision geometry below is written into reusable buffers instead of fresh
- * objects, and every expression keeps the exact operand order of the original
- * allocating implementation, so trajectories stay bit-identical.
- * `tests/simulationFingerprint.test.ts` pins that guarantee.
- *
- * This is not reentrant, which is safe because `stepGame` never invokes a
- * strategy: match code decides commands first, then steps the world.
- */
-
-const TANK_PART_COUNT = 3;
-const TANK_VERTEX_COUNT = 10;
-const TANK_PART_START = [0, 4, 7] as const;
-const TANK_PART_SIZE = [4, 3, 3] as const;
-const TANK_HULL_POINT_COUNT = 7;
-
-/**
- * Separation guard for the bounding-box rejections. World coordinates stay
- * under ~1e3 so double-precision projection error is around 1e-13; requiring a
- * 1e-6 gap keeps an early exit from ever deciding a marginal contact that the
- * full separating-axis test would have resolved differently.
- */
+const TANK_TANK_RESTITUTION = 0.05;
+const TANK_BALL_RESTITUTION = 0.32;
+const TANK_WALL_RESTITUTION = 0.05;
 const BOUNDS_REJECT_GUARD = 1e-6;
+
+const TANK_PART_COUNT = REFERENCE_TANK_CONVEX_PARTS.length;
+const TANK_PART_START: number[] = [];
+const TANK_PART_SIZE: number[] = [];
+let totalPartVertices = 0;
+for (const part of REFERENCE_TANK_CONVEX_PARTS) {
+  TANK_PART_START.push(totalPartVertices);
+  TANK_PART_SIZE.push(part.length);
+  totalPartVertices += part.length;
+}
+const TANK_VERTEX_COUNT = totalPartVertices;
+const TANK_HULL_POINT_COUNT = REFERENCE_TANK_OUTER_HULL.length;
+
+const FLAT_LOCAL_PART_COORDS = new Float64Array(TANK_VERTEX_COUNT * 2);
+{
+  let cursor = 0;
+  for (const part of REFERENCE_TANK_CONVEX_PARTS) {
+    for (const vertex of part) {
+      FLAT_LOCAL_PART_COORDS[cursor * 2] = vertex.x;
+      FLAT_LOCAL_PART_COORDS[cursor * 2 + 1] = vertex.y;
+      cursor += 1;
+    }
+  }
+}
+
+const FLAT_LOCAL_HULL_COORDS = new Float64Array(TANK_HULL_POINT_COUNT * 2);
+for (let index = 0; index < TANK_HULL_POINT_COUNT; index += 1) {
+  FLAT_LOCAL_HULL_COORDS[index * 2] = REFERENCE_TANK_OUTER_HULL[index].x;
+  FLAT_LOCAL_HULL_COORDS[index * 2 + 1] = REFERENCE_TANK_OUTER_HULL[index].y;
+}
 
 const tankVerticesA = new Float64Array(TANK_VERTEX_COUNT * 2);
 const tankVerticesB = new Float64Array(TANK_VERTEX_COUNT * 2);
 const tankPartBoundsA = new Float64Array(TANK_PART_COUNT * 4);
 const tankPartBoundsB = new Float64Array(TANK_PART_COUNT * 4);
-const tankHullLocals = new Float64Array(TANK_HULL_POINT_COUNT * 2);
 
 let hitNormalX = 0;
 let hitNormalY = 0;
@@ -62,17 +65,6 @@ let hullMaxX = 0;
 let hullMinY = 0;
 let hullMaxY = 0;
 
-/**
- * Two-entry angle cache. A hit returns exactly the value `Math.cos`/`Math.sin`
- * would return for the same angle, so results are unchanged; it only removes the
- * thousands of duplicate trig calls the per-vertex transform used to make.
- *
- * Keyed with `Object.is` rather than `===` so that `-0` cannot borrow `+0`'s
- * entry: `Math.sin(-0)` is `-0` while `Math.sin(0)` is `+0`. Tank angles from
- * `normalizeAngle` are never `-0`, but `Math.atan2` (used to seed training
- * states) and deserialised replays can produce one. The seed values are `NaN` so
- * that an `Object.is` hit on a `NaN` angle also returns `NaN`, matching `Math.cos`.
- */
 let trigAngle0 = Number.NaN;
 let trigCos0 = Number.NaN;
 let trigSin0 = Number.NaN;
@@ -104,28 +96,58 @@ function loadTrig(angle: number): void {
   trigSin = trigSin0;
 }
 
-export function stepGame(state: GameState, commands: CommandMap, dt: number): void {
+export function stepGame(
+  state: GameState,
+  commands: CommandMap,
+  dt: number,
+  collisionIterations = COLLISION_ITERATIONS
+): void {
   state.lastGoal = null;
 
   for (const tank of state.tanks) {
-    integrateTank(tank, sanitizeCommand(commands[tank.id]), dt);
+    const requested = sanitizeCommand(commands[tank.id]);
+    const effective = dequeueEffectiveCommand(tank, requested);
+    recordCommandTelemetry(tank, effective, dt);
+    integrateTank(tank, effective, dt);
   }
 
-  integrateBall(state.ball, dt);
+  integrateBall(state.ball, state.config, dt);
   if (enforceBallBounds(state, true)) {
     finishStep(state, dt);
     return;
   }
 
-  for (let i = 0; i < COLLISION_ITERATIONS; i += 1) {
+  let tankCollidedPair = false;
+  let pairCollisionImpulse = 0;
+
+  for (let iteration = 0; iteration < collisionIterations; iteration += 1) {
     for (const tank of state.tanks) {
-      enforceTankBounds(tank);
+      const clampedWall = enforceTankBounds(tank, state.config);
+      if (
+        iteration === 0 &&
+        clampedWall &&
+        (tank.lastAppliedCommand.leftTrack !== 0 || tank.lastAppliedCommand.rightTrack !== 0) &&
+        Math.hypot(tank.velocity.x, tank.velocity.y) < tank.spec.forwardSpeed * 0.25 &&
+        Math.abs(tank.angularVelocity) < tank.spec.turnRate * 0.25
+      ) {
+        tank.telemetry.wallStallSeconds += dt;
+      }
     }
-    resolveTankTankCollisions(state.tanks);
+    const tankImpact = resolveTankTankCollisions(state.tanks);
+    if (tankImpact.collided) {
+      tankCollidedPair = true;
+      pairCollisionImpulse = Math.max(pairCollisionImpulse, tankImpact.maxNormalSpeed);
+    }
     resolveTankBallCollisions(state);
     if (enforceBallBounds(state, true)) {
-      finishStep(state, dt);
-      return;
+      break;
+    }
+  }
+
+  if (tankCollidedPair) {
+    for (const tank of state.tanks) {
+      tank.telemetry.opponentCollisions += 1;
+      tank.telemetry.opponentCollisionImpulse += pairCollisionImpulse;
     }
   }
 
@@ -137,158 +159,198 @@ function finishStep(state: GameState, dt: number): void {
   state.frame += 1;
 }
 
+function dequeueEffectiveCommand(tank: Tank, requested: TankCommand): TankCommand {
+  const latency = Math.max(0, tank.spec.commandLatencyFrames);
+  if (latency === 0) {
+    return requested;
+  }
+
+  while (tank.commandQueue.length < latency) {
+    tank.commandQueue.push({ ...tank.lastAppliedCommand });
+  }
+  tank.commandQueue.push({
+    leftTrack: requested.leftTrack,
+    rightTrack: requested.rightTrack
+  });
+  return tank.commandQueue.shift() ?? requested;
+}
+
+function recordCommandTelemetry(tank: Tank, command: TankCommand, dt: number): void {
+  const prev = tank.lastAppliedCommand;
+  const activeMagnitude = Math.abs(command.leftTrack) + Math.abs(command.rightTrack);
+
+  if (activeMagnitude > 0) {
+    tank.telemetry.activeMotorSeconds += dt;
+    tank.telemetry.trackEffortSeconds += 0.5 * activeMagnitude * dt;
+  }
+
+  const changed = command.leftTrack !== prev.leftTrack || command.rightTrack !== prev.rightTrack;
+  if (changed && activeMagnitude > 0) {
+    const reversedMotor =
+      prev.leftTrack * command.leftTrack < 0 || prev.rightTrack * command.rightTrack < 0;
+    tank.telemetry.commandSwitches += reversedMotor ? 2 : 1;
+  }
+
+  tank.lastAppliedCommand = {
+    leftTrack: command.leftTrack,
+    rightTrack: command.rightTrack
+  };
+}
+
 function integrateTank(tank: Tank, command: TankCommand, dt: number): void {
+  const spec = tank.spec;
   const activeTracks = Math.abs(command.leftTrack) + Math.abs(command.rightTrack);
-  const powerScale = activeTracks === 0 ? 0 : trackPowerScale(tank);
+
+  loadTrig(tank.angle);
+  const forwardX = trigCos;
+  const forwardY = trigSin;
+  const lateralX = -forwardY;
+  const lateralY = forwardX;
+
+  const currentForwardSpeed = tank.velocity.x * forwardX + tank.velocity.y * forwardY;
+  const currentLateralSpeed = tank.velocity.x * lateralX + tank.velocity.y * lateralY;
 
   if (activeTracks > 0) {
-    tank.stamina = Math.max(
-      0,
-      tank.stamina - activeTracks * FIELD.tankStaminaDrainPerTrackSecond * powerScale * dt
+    const longitudinalInput = (command.leftTrack + command.rightTrack) * 0.5;
+    const turnInput = (command.leftTrack - command.rightTrack) * 0.5;
+
+    const targetLinearSpeed =
+      longitudinalInput >= 0
+        ? longitudinalInput * spec.forwardSpeed
+        : longitudinalInput * spec.reverseSpeed;
+    const targetAngularVelocity = turnInput * spec.turnRate;
+
+    const linearAccelRate =
+      Math.abs(targetLinearSpeed) >= Math.abs(currentForwardSpeed) &&
+      targetLinearSpeed * currentForwardSpeed >= 0
+        ? spec.linearAcceleration
+        : spec.linearDeceleration;
+    const angularAccelRate =
+      Math.abs(targetAngularVelocity) >= Math.abs(tank.angularVelocity) &&
+      targetAngularVelocity * tank.angularVelocity >= 0
+        ? spec.angularAcceleration
+        : spec.angularDeceleration;
+
+    const nextAngularVelocity = moveToward(
+      tank.angularVelocity,
+      targetAngularVelocity,
+      angularAccelRate * dt
     );
-    applyPoweredTrackMotion(tank, command, powerScale, dt);
+    const nextForwardSpeed = moveToward(
+      currentForwardSpeed,
+      targetLinearSpeed,
+      linearAccelRate * dt
+    );
+    // Skid-steer pivot offset: rotating at omega around (+pivotForwardOffset, 0) sweeps
+    // the chassis origin (0, 0) laterally by -omega * pivotForwardOffset * geometryScale.
+    const pivotOffset = spec.pivotForwardOffset * spec.geometryScale;
+    const targetLateralSpeed = -nextAngularVelocity * pivotOffset;
+    const nextLateralSpeed = moveToward(
+      currentLateralSpeed,
+      targetLateralSpeed,
+      spec.lateralGripAcceleration * dt
+    );
+
+    tank.angularVelocity = nextAngularVelocity;
+    tank.velocity.x = forwardX * nextForwardSpeed + lateralX * nextLateralSpeed;
+    tank.velocity.y = forwardY * nextForwardSpeed + lateralY * nextLateralSpeed;
   } else {
-    tank.stamina = Math.min(
-      tank.maxStamina,
-      tank.stamina + FIELD.tankStaminaRecoveryPerSecond * dt
+    tank.angularVelocity = moveToward(tank.angularVelocity, 0, spec.angularDeceleration * dt);
+    const nextForwardSpeed = moveToward(currentForwardSpeed, 0, spec.linearDeceleration * dt);
+    const pivotOffset = spec.pivotForwardOffset * spec.geometryScale;
+    const coastLateralTarget = -tank.angularVelocity * pivotOffset;
+    const nextLateralSpeed = moveToward(
+      currentLateralSpeed,
+      coastLateralTarget,
+      spec.lateralGripAcceleration * dt
     );
-    applyGroundFriction(tank, dt);
+    tank.velocity.x = forwardX * nextForwardSpeed + lateralX * nextLateralSpeed;
+    tank.velocity.y = forwardY * nextForwardSpeed + lateralY * nextLateralSpeed;
   }
 
   limitTankVelocity(tank);
 
+  const midAngle = tank.angle + tank.angularVelocity * dt * 0.5;
   tank.angle = normalizeAngle(tank.angle + tank.angularVelocity * dt);
-  tank.position.x += tank.velocity.x * dt;
-  tank.position.y += tank.velocity.y * dt;
-}
-
-function trackPowerScale(tank: Tank): number {
-  const ratio = tank.maxStamina > 0 ? tank.stamina / tank.maxStamina : 0;
-  if (ratio >= FULL_POWER_STAMINA_RATIO) {
-    return 1;
-  }
-
-  return clamp01(ratio / FULL_POWER_STAMINA_RATIO);
-}
-
-function integrateBall(ball: Ball, dt: number): void {
-  ball.position.x += ball.velocity.x * dt;
-  ball.position.y += ball.velocity.y * dt;
-  applyBallFriction(ball.velocity, dt);
-}
-
-function applyPoweredTrackMotion(
-  tank: Tank,
-  command: TankCommand,
-  staminaScale: number,
-  dt: number
-): void {
-  const forward = { x: Math.cos(tank.angle), y: Math.sin(tank.angle) };
-  const lateral = { x: -forward.y, y: forward.x };
-  const currentForwardSpeed = tank.velocity.x * forward.x + tank.velocity.y * forward.y;
-  const currentLateralSpeed = tank.velocity.x * lateral.x + tank.velocity.y * lateral.y;
-  const desiredForwardSpeed =
-    ((command.leftTrack + command.rightTrack) / 2) * tank.maxTrackSpeed * staminaScale;
-  const desiredAngularVelocity =
-    ((command.leftTrack - command.rightTrack) * tank.maxTrackSpeed / (2 * tank.width)) *
-    staminaScale;
-
-  const nextForwardSpeed = moveToward(
-    currentForwardSpeed,
-    desiredForwardSpeed,
-    TANK_DRIVE_ACCELERATION * dt
-  );
-  const nextLateralSpeed = moveToward(
-    currentLateralSpeed,
-    0,
-    TANK_LATERAL_GRIP_ACCELERATION * dt
-  );
-
-  tank.velocity.x = forward.x * nextForwardSpeed + lateral.x * nextLateralSpeed;
-  tank.velocity.y = forward.y * nextForwardSpeed + lateral.y * nextLateralSpeed;
-  tank.angularVelocity = moveToward(
-    tank.angularVelocity,
-    desiredAngularVelocity,
-    TANK_TRACK_ANGULAR_ACCELERATION * dt
-  );
-}
-
-function applyGroundFriction(tank: Tank, dt: number): void {
-  const speed = Math.hypot(tank.velocity.x, tank.velocity.y);
-  const friction = tank.staticFriction * FIELD.gravity;
-  const deceleration = friction * dt;
-
-  if (speed <= deceleration) {
-    tank.velocity.x = 0;
-    tank.velocity.y = 0;
-  } else if (speed > 0) {
-    const scale = (speed - deceleration) / speed;
-    tank.velocity.x *= scale;
-    tank.velocity.y *= scale;
-  }
-
-  const angularDeceleration = TANK_IDLE_ANGULAR_FRICTION * dt;
-  if (Math.abs(tank.angularVelocity) <= angularDeceleration) {
-    tank.angularVelocity = 0;
+  if (Math.abs(tank.angularVelocity) > 1e-5) {
+    // Midpoint integration preserves circular arc geometry during pivot turns.
+    const dAngle = tank.angularVelocity * dt;
+    const c = Math.cos(dAngle * 0.5);
+    const s = Math.sin(dAngle * 0.5);
+    const vx = tank.velocity.x * c - tank.velocity.y * s;
+    const vy = tank.velocity.x * s + tank.velocity.y * c;
+    void midAngle;
+    tank.position.x += vx * dt;
+    tank.position.y += vy * dt;
   } else {
-    tank.angularVelocity -= Math.sign(tank.angularVelocity) * angularDeceleration;
+    tank.position.x += tank.velocity.x * dt;
+    tank.position.y += tank.velocity.y * dt;
   }
 }
 
 function limitTankVelocity(tank: Tank): void {
+  const maxLinear =
+    Math.max(tank.spec.forwardSpeed, tank.spec.reverseSpeed) +
+    Math.abs(tank.spec.pivotForwardOffset * tank.spec.geometryScale) * tank.spec.turnRate;
   const speed = Math.hypot(tank.velocity.x, tank.velocity.y);
-  if (speed > tank.maxTrackSpeed) {
-    const scale = tank.maxTrackSpeed / speed;
+  if (speed > maxLinear && maxLinear > 0) {
+    const scale = maxLinear / speed;
     tank.velocity.x *= scale;
     tank.velocity.y *= scale;
   }
 
-  const maxAngularVelocity = tank.maxTrackSpeed * 2 / tank.trackWidth;
-  tank.angularVelocity = clamp(tank.angularVelocity, -maxAngularVelocity, maxAngularVelocity);
+  tank.angularVelocity = clamp(tank.angularVelocity, -tank.spec.turnRate, tank.spec.turnRate);
 }
 
-function enforceTankBounds(tank: Tank): void {
+function integrateBall(ball: Ball, config: Readonly<ArenaConfig>, dt: number): void {
+  ball.position.x += ball.velocity.x * dt;
+  ball.position.y += ball.velocity.y * dt;
+
+  const exponentialDamping = Math.exp(-config.ballDampingPerSecond * dt);
+  ball.velocity.x *= exponentialDamping;
+  ball.velocity.y *= exponentialDamping;
+
+  const speed = Math.hypot(ball.velocity.x, ball.velocity.y);
+  const coulombDrop = config.ballRollingFriction * dt;
+  if (speed <= coulombDrop) {
+    ball.velocity.x = 0;
+    ball.velocity.y = 0;
+  } else if (coulombDrop > 0) {
+    const ratio = (speed - coulombDrop) / speed;
+    ball.velocity.x *= ratio;
+    ball.velocity.y *= ratio;
+  }
+}
+
+function enforceTankBounds(tank: Tank, config: Readonly<ArenaConfig>): boolean {
   loadTankHullBounds(tank);
+  let clamped = false;
 
   if (hullMinX < 0) {
     tank.position.x -= hullMinX;
     tank.velocity.x = Math.max(0, -tank.velocity.x * TANK_WALL_RESTITUTION);
-  } else if (hullMaxX > FIELD.length) {
-    tank.position.x -= hullMaxX - FIELD.length;
+    clamped = true;
+  } else if (hullMaxX > config.fieldLength) {
+    tank.position.x -= hullMaxX - config.fieldLength;
     tank.velocity.x = Math.min(0, -tank.velocity.x * TANK_WALL_RESTITUTION);
+    clamped = true;
   }
 
-  // The horizontal correction above only moves `position.x`, so the vertical
-  // extents are unchanged and can be reused instead of recomputed.
   if (hullMinY < 0) {
     tank.position.y -= hullMinY;
     tank.velocity.y = Math.max(0, -tank.velocity.y * TANK_WALL_RESTITUTION);
-  } else if (hullMaxY > FIELD.width) {
-    tank.position.y -= hullMaxY - FIELD.width;
+    clamped = true;
+  } else if (hullMaxY > config.fieldWidth) {
+    tank.position.y -= hullMaxY - config.fieldWidth;
     tank.velocity.y = Math.min(0, -tank.velocity.y * TANK_WALL_RESTITUTION);
+    clamped = true;
   }
+
+  return clamped;
 }
 
 function loadTankHullBounds(tank: Tank): void {
-  const halfLength = tank.length / 2;
-  const halfWidth = tank.width / 2;
-  const nose = tank.noseLength;
-
-  tankHullLocals[0] = -halfLength;
-  tankHullLocals[1] = -halfWidth;
-  tankHullLocals[2] = halfLength;
-  tankHullLocals[3] = -halfWidth;
-  tankHullLocals[4] = halfLength + nose;
-  tankHullLocals[5] = -halfWidth;
-  tankHullLocals[6] = halfLength;
-  tankHullLocals[7] = 0;
-  tankHullLocals[8] = halfLength + nose;
-  tankHullLocals[9] = halfWidth;
-  tankHullLocals[10] = halfLength;
-  tankHullLocals[11] = halfWidth;
-  tankHullLocals[12] = -halfLength;
-  tankHullLocals[13] = halfWidth;
-
+  const scale = tank.spec.geometryScale;
   loadTrig(tank.angle);
   const cos = trigCos;
   const sin = trigSin;
@@ -301,8 +363,8 @@ function loadTankHullBounds(tank: Tank): void {
   let maxY = Number.NEGATIVE_INFINITY;
 
   for (let index = 0; index < TANK_HULL_POINT_COUNT; index += 1) {
-    const localX = tankHullLocals[index * 2];
-    const localY = tankHullLocals[index * 2 + 1];
+    const localX = FLAT_LOCAL_HULL_COORDS[index * 2] * scale;
+    const localY = FLAT_LOCAL_HULL_COORDS[index * 2 + 1] * scale;
     const worldX = originX + cos * localX - sin * localY;
     const worldY = originY + sin * localX + cos * localY;
     minX = Math.min(minX, worldX);
@@ -318,52 +380,117 @@ function loadTankHullBounds(tank: Tank): void {
 }
 
 function enforceBallBounds(state: GameState, allowScore: boolean): boolean {
-  const ball = state.ball;
+  const { ball, config } = state;
+  const restitution = config.wallRestitution;
 
-  if (ball.position.x <= ball.radius) {
-    if (allowScore && isInsideGoalMouth(ball.position.y)) {
-      scoreGoal(state, goalTeamForSide('left'));
-      return true;
-    }
-    ball.position.x = ball.radius;
-    ball.velocity.x = Math.abs(ball.velocity.x) * BALL_WALL_RESTITUTION;
-  }
-
-  if (ball.position.x >= FIELD.length - ball.radius) {
-    if (allowScore && isInsideGoalMouth(ball.position.y)) {
-      scoreGoal(state, goalTeamForSide('right'));
-      return true;
-    }
-    ball.position.x = FIELD.length - ball.radius;
-    ball.velocity.x = -Math.abs(ball.velocity.x) * BALL_WALL_RESTITUTION;
-  }
-
-  if (ball.position.y <= ball.radius) {
+  // Top & bottom side walls
+  if (ball.position.y < ball.radius) {
     ball.position.y = ball.radius;
-    ball.velocity.y = Math.abs(ball.velocity.y) * BALL_WALL_RESTITUTION;
+    ball.velocity.y = Math.abs(ball.velocity.y) * restitution;
+  } else if (ball.position.y > config.fieldWidth - ball.radius) {
+    ball.position.y = config.fieldWidth - ball.radius;
+    ball.velocity.y = -Math.abs(ball.velocity.y) * restitution;
   }
 
-  if (ball.position.y >= FIELD.width - ball.radius) {
-    ball.position.y = FIELD.width - ball.radius;
-    ball.velocity.y = -Math.abs(ball.velocity.y) * BALL_WALL_RESTITUTION;
+  // Left goal & end wall (x = 0)
+  if (ball.position.x < ball.radius) {
+    if (resolveEndWallOrGoal(state, 'left', config.leftGoal, 0, 1, allowScore)) {
+      return true;
+    }
+  }
+
+  // Right goal & end wall (x = fieldLength)
+  if (ball.position.x > config.fieldLength - ball.radius) {
+    if (resolveEndWallOrGoal(state, 'right', config.rightGoal, config.fieldLength, -1, allowScore)) {
+      return true;
+    }
   }
 
   return false;
 }
 
-function resolveTankTankCollisions(tanks: Tank[]): void {
+function resolveEndWallOrGoal(
+  state: GameState,
+  side: 'left' | 'right',
+  goal: Readonly<GoalSpec>,
+  wallX: number,
+  inwardNormalX: 1 | -1,
+  allowScore: boolean
+): boolean {
+  const { ball, config } = state;
+  const halfMouth = goal.width / 2;
+  const topPostY = goal.centerY - halfMouth;
+  const bottomPostY = goal.centerY + halfMouth;
+
+  // Flat wall outside the goal mouth
+  if (ball.position.y <= topPostY || ball.position.y >= bottomPostY) {
+    ball.position.x = wallX + inwardNormalX * ball.radius;
+    ball.velocity.x = inwardNormalX * Math.abs(ball.velocity.x) * config.wallRestitution;
+    return false;
+  }
+
+  // Inside the goal mouth span: check circular bounce against the two physical goalposts first
+  collideBallWithPost(ball, wallX, topPostY, config.wallRestitution);
+  collideBallWithPost(ball, wallX, bottomPostY, config.wallRestitution);
+
+  if (!allowScore) {
+    // During tank-ball separation substeps, prevent pushing the ball out through non-goal walls,
+    // while allowing it into the open goal mouth.
+    return false;
+  }
+
+  // Goal counts when the ball center crosses the goal line between the posts
+  const crossedGoalLine = side === 'left' ? ball.position.x <= 0 : ball.position.x >= wallX;
+  if (crossedGoalLine && isInsideGoalMouth(ball.position.y, goal)) {
+    scoreGoal(state, goalTeamForSide(side));
+    return true;
+  }
+
+  return false;
+}
+
+function collideBallWithPost(ball: Ball, postX: number, postY: number, restitution: number): void {
+  const dx = ball.position.x - postX;
+  const dy = ball.position.y - postY;
+  const distance = Math.hypot(dx, dy);
+  if (distance >= ball.radius || distance <= EPSILON) {
+    return;
+  }
+
+  const nx = dx / distance;
+  const ny = dy / distance;
+  const overlap = ball.radius - distance;
+  ball.position.x += nx * overlap;
+  ball.position.y += ny * overlap;
+
+  const vn = ball.velocity.x * nx + ball.velocity.y * ny;
+  if (vn < 0) {
+    ball.velocity.x -= (1 + restitution) * vn * nx;
+    ball.velocity.y -= (1 + restitution) * vn * ny;
+  }
+}
+
+function resolveTankTankCollisions(tanks: Tank[]): { collided: boolean; maxNormalSpeed: number } {
+  let collided = false;
+  let maxNormalSpeed = 0;
+
   for (let i = 0; i < tanks.length; i += 1) {
     for (let j = i + 1; j < tanks.length; j += 1) {
       const a = tanks[i];
       const b = tanks[j];
-      // Both hulls are captured once per pair. The original implementation also
-      // built its vertex lists before resolving any part pair, so later part
-      // pairs intentionally test against pre-correction geometry.
+
+      const centerDx = b.position.x - a.position.x;
+      const centerDy = b.position.y - a.position.y;
+      const maxReach = a.radius + b.radius + BOUNDS_REJECT_GUARD;
+      if (centerDx * centerDx + centerDy * centerDy > maxReach * maxReach) {
+        continue;
+      }
+
       writeTankGeometry(a, tankVerticesA, tankPartBoundsA);
       writeTankGeometry(b, tankVerticesB, tankPartBoundsB);
 
-      const invMassA = 1 / a.mass;
-      const invMassB = 1 / b.mass;
+      const invMassA = 1 / a.spec.massKg;
+      const invMassB = 1 / b.spec.massKg;
       const invMassSum = invMassA + invMassB;
 
       for (let partA = 0; partA < TANK_PART_COUNT; partA += 1) {
@@ -371,19 +498,29 @@ function resolveTankTankCollisions(tanks: Tank[]): void {
           if (partBoundsSeparated(tankPartBoundsA, partA, tankPartBoundsB, partB)) {
             continue;
           }
-          if (!satPartCollision(
-            tankVerticesA,
-            TANK_PART_START[partA],
-            TANK_PART_SIZE[partA],
-            tankVerticesB,
-            TANK_PART_START[partB],
-            TANK_PART_SIZE[partB]
-          )) {
+          if (
+            !satPartCollision(
+              tankVerticesA,
+              TANK_PART_START[partA],
+              TANK_PART_SIZE[partA],
+              tankVerticesB,
+              TANK_PART_START[partB],
+              TANK_PART_SIZE[partB]
+            )
+          ) {
             continue;
           }
 
+          collided = true;
           const normalX = hitNormalX;
           const normalY = hitNormalY;
+          const relVx = b.velocity.x - a.velocity.x;
+          const relVy = b.velocity.y - a.velocity.y;
+          const closingSpeed = Math.max(0, -(relVx * normalX + relVy * normalY));
+          if (closingSpeed > maxNormalSpeed) {
+            maxNormalSpeed = closingSpeed;
+          }
+
           const correction = Math.max(0, hitPenetration - POSITION_SLOP) / invMassSum;
           a.position.x -= normalX * correction * invMassA;
           a.position.y -= normalY * correction * invMassA;
@@ -403,12 +540,21 @@ function resolveTankTankCollisions(tanks: Tank[]): void {
       }
     }
   }
+
+  return { collided, maxNormalSpeed };
 }
 
 function resolveTankBallCollisions(state: GameState): void {
   const ball = state.ball;
 
   for (const tank of state.tanks) {
+    const dx = ball.position.x - tank.position.x;
+    const dy = ball.position.y - tank.position.y;
+    const maxReach = tank.radius + ball.radius + BOUNDS_REJECT_GUARD;
+    if (dx * dx + dy * dy > maxReach * maxReach) {
+      continue;
+    }
+
     if (!tankBallCollision(tank, ball.position.x, ball.position.y, ball.radius)) {
       continue;
     }
@@ -419,15 +565,31 @@ function resolveTankBallCollisions(state: GameState): void {
 
     separateTankAndBall(state, tank, normalX, normalY, penetration);
     const corrected = tankBallCollision(tank, ball.position.x, ball.position.y, ball.radius);
+    const impulseNormalX = corrected ? hitNormalX : normalX;
+    const impulseNormalY = corrected ? hitNormalY : normalY;
+
+    // Include rotational lever-arm velocity of the contact point so pivoting the fork
+    // genuinely flicks/sweeps the ball just like the physical crescent fork!
+    const contactOffsetX = ball.position.x - impulseNormalX * ball.radius - tank.position.x;
+    const contactOffsetY = ball.position.y - impulseNormalY * ball.radius - tank.position.y;
+    const tankPointVelocity: Vec2 = {
+      x: tank.velocity.x - tank.angularVelocity * contactOffsetY,
+      y: tank.velocity.y + tank.angularVelocity * contactOffsetX
+    };
+
+    const prevTankPointVx = tankPointVelocity.x;
+    const prevTankPointVy = tankPointVelocity.y;
     applyImpulse(
-      tank.velocity,
+      tankPointVelocity,
       ball.velocity,
-      corrected ? hitNormalX : normalX,
-      corrected ? hitNormalY : normalY,
-      1 / tank.mass,
+      impulseNormalX,
+      impulseNormalY,
+      1 / tank.spec.massKg,
       1 / ball.mass,
       TANK_BALL_RESTITUTION
     );
+    tank.velocity.x += tankPointVelocity.x - prevTankPointVx;
+    tank.velocity.y += tankPointVelocity.y - prevTankPointVy;
   }
 }
 
@@ -439,7 +601,7 @@ function separateTankAndBall(
   overlap: number
 ): void {
   const ball = state.ball;
-  const invTank = 1 / tank.mass;
+  const invTank = 1 / tank.spec.massKg;
   const invBall = 1 / ball.mass;
   const invSum = invTank + invBall;
   const correction = Math.max(0, overlap - POSITION_SLOP) / invSum;
@@ -448,17 +610,8 @@ function separateTankAndBall(
   tank.position.y -= normalY * correction * invTank;
   ball.position.x += normalX * correction * invBall;
   ball.position.y += normalY * correction * invBall;
-  enforceTankBounds(tank);
+  enforceTankBounds(tank, state.config);
   enforceBallBounds(state, false);
-
-  if (
-    tankBallCollision(tank, ball.position.x, ball.position.y, ball.radius) &&
-    hitPenetration > POSITION_SLOP
-  ) {
-    tank.position.x -= hitNormalX * hitPenetration;
-    tank.position.y -= hitNormalY * hitPenetration;
-    enforceTankBounds(tank);
-  }
 
   if (
     tankBallCollision(tank, ball.position.x, ball.position.y, ball.radius) &&
@@ -467,6 +620,15 @@ function separateTankAndBall(
     ball.position.x += hitNormalX * hitPenetration;
     ball.position.y += hitNormalY * hitPenetration;
     enforceBallBounds(state, false);
+  }
+
+  if (
+    tankBallCollision(tank, ball.position.x, ball.position.y, ball.radius) &&
+    hitPenetration > POSITION_SLOP
+  ) {
+    tank.position.x -= hitNormalX * hitPenetration;
+    tank.position.y -= hitNormalY * hitPenetration;
+    enforceTankBounds(tank, state.config);
   }
 }
 
@@ -487,7 +649,7 @@ function applyImpulse(
     return;
   }
 
-  const impulseMagnitude = -(1 + restitution) * speedAlongNormal / (invMassA + invMassB);
+  const impulseMagnitude = (-(1 + restitution) * speedAlongNormal) / (invMassA + invMassB);
   const impulseX = impulseMagnitude * normalX;
   const impulseY = impulseMagnitude * normalY;
 
@@ -497,35 +659,24 @@ function applyImpulse(
   velocityB.y += impulseY * invMassB;
 }
 
-/**
- * Writes the tank's three convex parts into `vertices` as interleaved world
- * coordinates and records a per-part bounding box for cheap rejection. Vertex
- * order matches the original part list exactly, because the separating-axis
- * result depends on edge order.
- */
-function writeTankGeometry(tank: Tank, vertices: Float64Array, partBounds: Float64Array): void {
-  const halfLength = tank.length / 2;
-  const halfWidth = tank.width / 2;
-  const nose = tank.noseLength;
-
+export function writeTankGeometry(
+  tank: Readonly<Tank>,
+  vertices: Float64Array,
+  partBounds: Float64Array
+): void {
+  const scale = tank.spec.geometryScale;
   loadTrig(tank.angle);
   const cos = trigCos;
   const sin = trigSin;
   const originX = tank.position.x;
   const originY = tank.position.y;
 
-  writeVertex(vertices, 0, originX, originY, cos, sin, -halfLength, -halfWidth);
-  writeVertex(vertices, 1, originX, originY, cos, sin, halfLength, -halfWidth);
-  writeVertex(vertices, 2, originX, originY, cos, sin, halfLength, halfWidth);
-  writeVertex(vertices, 3, originX, originY, cos, sin, -halfLength, halfWidth);
-
-  writeVertex(vertices, 4, originX, originY, cos, sin, halfLength, -halfWidth);
-  writeVertex(vertices, 5, originX, originY, cos, sin, halfLength + nose, -halfWidth);
-  writeVertex(vertices, 6, originX, originY, cos, sin, halfLength, 0);
-
-  writeVertex(vertices, 7, originX, originY, cos, sin, halfLength, 0);
-  writeVertex(vertices, 8, originX, originY, cos, sin, halfLength + nose, halfWidth);
-  writeVertex(vertices, 9, originX, originY, cos, sin, halfLength, halfWidth);
+  for (let index = 0; index < TANK_VERTEX_COUNT; index += 1) {
+    const localX = FLAT_LOCAL_PART_COORDS[index * 2] * scale;
+    const localY = FLAT_LOCAL_PART_COORDS[index * 2 + 1] * scale;
+    vertices[index * 2] = originX + cos * localX - sin * localY;
+    vertices[index * 2 + 1] = originY + sin * localX + cos * localY;
+  }
 
   for (let part = 0; part < TANK_PART_COUNT; part += 1) {
     const start = TANK_PART_START[part];
@@ -549,24 +700,6 @@ function writeTankGeometry(tank: Tank, vertices: Float64Array, partBounds: Float
   }
 }
 
-function writeVertex(
-  vertices: Float64Array,
-  index: number,
-  originX: number,
-  originY: number,
-  cos: number,
-  sin: number,
-  localX: number,
-  localY: number
-): void {
-  vertices[index * 2] = originX + cos * localX - sin * localY;
-  vertices[index * 2 + 1] = originY + sin * localX + cos * localY;
-}
-
-/**
- * Convex parts separated by more than the guard band cannot intersect, so the
- * separating-axis test would report no collision for them.
- */
 function partBoundsSeparated(
   boundsA: Float64Array,
   partA: number,
@@ -575,10 +708,12 @@ function partBoundsSeparated(
 ): boolean {
   const a = partA * 4;
   const b = partB * 4;
-  return boundsA[a + 2] + BOUNDS_REJECT_GUARD < boundsB[b] ||
+  return (
+    boundsA[a + 2] + BOUNDS_REJECT_GUARD < boundsB[b] ||
     boundsB[b + 2] + BOUNDS_REJECT_GUARD < boundsA[a] ||
     boundsA[a + 3] + BOUNDS_REJECT_GUARD < boundsB[b + 1] ||
-    boundsB[b + 3] + BOUNDS_REJECT_GUARD < boundsA[a + 1];
+    boundsB[b + 3] + BOUNDS_REJECT_GUARD < boundsA[a + 1]
+  );
 }
 
 function satPartCollision(
@@ -627,16 +762,16 @@ function satPartCollision(
     let minA = Number.POSITIVE_INFINITY;
     let maxA = Number.NEGATIVE_INFINITY;
     for (let index = 0; index < countA; index += 1) {
-      const value = verticesA[(startA + index) * 2] * axisX +
-        verticesA[(startA + index) * 2 + 1] * axisY;
+      const value =
+        verticesA[(startA + index) * 2] * axisX + verticesA[(startA + index) * 2 + 1] * axisY;
       minA = Math.min(minA, value);
       maxA = Math.max(maxA, value);
     }
     let minB = Number.POSITIVE_INFINITY;
     let maxB = Number.NEGATIVE_INFINITY;
     for (let index = 0; index < countB; index += 1) {
-      const value = verticesB[(startB + index) * 2] * axisX +
-        verticesB[(startB + index) * 2 + 1] * axisY;
+      const value =
+        verticesB[(startB + index) * 2] * axisX + verticesB[(startB + index) * 2 + 1] * axisY;
       minB = Math.min(minB, value);
       maxB = Math.max(maxB, value);
     }
@@ -682,14 +817,16 @@ function tankBallCollision(
     if (circleBoundsSeparated(tankPartBoundsA, part, ballX, ballY, ballRadius)) {
       continue;
     }
-    if (!circlePartCollision(
-      tankVerticesA,
-      TANK_PART_START[part],
-      TANK_PART_SIZE[part],
-      ballX,
-      ballY,
-      ballRadius
-    )) {
+    if (
+      !circlePartCollision(
+        tankVerticesA,
+        TANK_PART_START[part],
+        TANK_PART_SIZE[part],
+        ballX,
+        ballY,
+        ballRadius
+      )
+    ) {
       continue;
     }
     if (!found || hitPenetration > bestPenetration) {
@@ -710,11 +847,6 @@ function tankBallCollision(
   return true;
 }
 
-/**
- * A circle whose expanded box clears the part's box is farther than `radius`
- * from every edge and is outside the part, which is exactly the case the full
- * circle/polygon test rejects.
- */
 function circleBoundsSeparated(
   partBounds: Float64Array,
   part: number,
@@ -723,10 +855,12 @@ function circleBoundsSeparated(
   radius: number
 ): boolean {
   const base = part * 4;
-  return centerX - radius > partBounds[base + 2] + BOUNDS_REJECT_GUARD ||
+  return (
+    centerX - radius > partBounds[base + 2] + BOUNDS_REJECT_GUARD ||
     centerX + radius < partBounds[base] - BOUNDS_REJECT_GUARD ||
     centerY - radius > partBounds[base + 3] + BOUNDS_REJECT_GUARD ||
-    centerY + radius < partBounds[base + 1] - BOUNDS_REJECT_GUARD;
+    centerY + radius < partBounds[base + 1] - BOUNDS_REJECT_GUARD
+  );
 }
 
 function circlePartCollision(
@@ -771,7 +905,11 @@ function circlePartCollision(
     }
 
     const lengthSquared = edgeX * edgeX + edgeY * edgeY || 1;
-    const t = clamp(((centerX - startX) * edgeX + (centerY - startY) * edgeY) / lengthSquared, 0, 1);
+    const t = clamp(
+      ((centerX - startX) * edgeX + (centerY - startY) * edgeY) / lengthSquared,
+      0,
+      1
+    );
     const pointX = startX + edgeX * t;
     const pointY = startY + edgeY * t;
     const pointDistance = Math.hypot(centerX - pointX, centerY - pointY);
@@ -810,39 +948,26 @@ function circlePartCollision(
 
 function scoreGoal(state: GameState, team: 'red' | 'blue'): void {
   state.score[team] += 1;
-  state.lastGoal = { team, frame: state.frame, time: state.time };
+  state.lastGoal = {
+    team,
+    frame: state.frame + 1,
+    time: state.time
+  };
   resetForKickoff(state);
 }
 
-function applyBallFriction(velocity: Vec2, dt: number): void {
-  const damping = FIELD.ballDampingPerSecond ** dt;
-  velocity.x *= damping;
-  velocity.y *= damping;
-
-  if (Math.hypot(velocity.x, velocity.y) < 4) {
-    velocity.x = 0;
-    velocity.y = 0;
+function moveToward(current: number, target: number, maxDelta: number): number {
+  if (Math.abs(target - current) <= maxDelta) {
+    return target;
   }
+  return current + Math.sign(target - current) * maxDelta;
 }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-function moveToward(value: number, target: number, maxDelta: number): number {
-  const delta = target - value;
-  if (Math.abs(delta) <= maxDelta) {
-    return target;
-  }
-
-  return value + Math.sign(delta) * maxDelta;
-}
-
-function clamp01(value: number): number {
-  return Math.max(0, Math.min(1, value));
-}
-
-function normalizeAngle(angle: number): number {
+export function normalizeAngle(angle: number): number {
   let normalized = angle;
   while (normalized <= -Math.PI) {
     normalized += Math.PI * 2;

@@ -2,6 +2,15 @@ import type { GameState, Team } from './model';
 
 export type TrackPower = -1 | 0 | 1;
 
+/**
+ * Hardware-compatible track command.
+ * Real vehicle driving (`E:\PetTank` + ESP32-C3 DRV8833 firmware) uses the 5 discrete states:
+ * - STOP:    { leftTrack: 0, rightTrack: 0 }
+ * - FORWARD: { leftTrack: 1, rightTrack: 1 }
+ * - REVERSE: { leftTrack: -1, rightTrack: -1 }
+ * - LEFT:    { leftTrack: -1, rightTrack: 1 }
+ * - RIGHT:   { leftTrack: 1, rightTrack: -1 }
+ */
 export type TankCommand = {
   leftTrack: TrackPower;
   rightTrack: TrackPower;
@@ -15,6 +24,10 @@ export type Strategy = {
 };
 
 export const STOP: TankCommand = { leftTrack: 0, rightTrack: 0 };
+export const FORWARD: TankCommand = { leftTrack: 1, rightTrack: 1 };
+export const REVERSE: TankCommand = { leftTrack: -1, rightTrack: -1 };
+export const TURN_LEFT: TankCommand = { leftTrack: -1, rightTrack: 1 };
+export const TURN_RIGHT: TankCommand = { leftTrack: 1, rightTrack: -1 };
 
 export function idleCommands(): CommandMap {
   return {};
@@ -59,10 +72,10 @@ export class AiClock {
 }
 
 function sanitizeTrack(track: number): TrackPower {
-  if (track > 0) {
+  if (track > 0.5) {
     return 1;
   }
-  if (track < 0) {
+  if (track < -0.5) {
     return -1;
   }
   return 0;

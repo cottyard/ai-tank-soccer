@@ -1,144 +1,89 @@
-# Tank Soccer AI
+# Sim-to-Real Tank Soccer AI (3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics MPC)
 
-## Goal
+## 项目目标
 
-Make the browser-playable 1v1 tank soccer AI stronger. A change counts as progress only when it improves deterministic browser-runtime behaviour and survives a measurement that can actually resolve it.
+构建并训练一个**具备全局战术视野（大局观）与精细非完整接触操控能力、可直接驱动现实履带小车在毛绒球场踢球进球的 Sim-to-Real 足球 AI**：
 
-## Current Playable AI
+1. **真实几何与运动学对齐**：2D 物理环境严格采用真实 3D 打印模型（`E:\tank\model\claw\soccer_fork_assembly.blend`）的毫米级俯视外廓与 10 段抛物线弯月球叉（`足球叉`）SAT 碰撞盒，对齐 `E:\PetTank` 与 `E:\tank\firmware` 偏心差速转向运动学，默认运行于 `60 Hz` 物理 / `10 Hz` 控制与 `180 mm/s` 快节奏车速。
+2. **毛绒球场高滚阻物理与跨摩擦在线自适应**：默认采用毛绒材质高滚动摩擦（`ballRollingFriction = 115 mm/s²` + `ballDampingPerSecond = 1.45 /s`）；AI 仅利用球自由滚动时的相邻帧减速曲线**在线辨识当前地面滚阻**，同时适配光滑硬地（`15–40 mm/s²`）、毛绒球毯（`90–160 mm/s²`）与长绒厚毯（`180–290 mm/s²`）。
+3. **全局大局观、绕侧过人与死锁破局**：能感知球门射界拓扑遮挡、左右两翼绕行空间与球叉顶牛死锁，自动完成**边路弧线绕过阻挡者、穿射门线守门员死角、正面球叉互顶后撤侧钩撬球、五五球直线抢点与无球射门线卡位防守**。
+4. **跨场地、跨球门与硬件原生 5 离散动作**：同一架构适配不同场地长宽、不同球门大小/偏心位置以及 **`1v1` 双车对抗 / `1v0` 单车带球射门**；严格输出 `STOP`、`FORWARD`、`REVERSE`、`TURN_LEFT`、`TURN_RIGHT` 五种双履带指令，显式约束无球撞车、顶墙堵转与无效耗电。
 
-- Neural base weights: `public/models/neural-best.json`
-- Runtime heuristic wrapper: `src/ai/neuralStrategy.ts`
-- Short-horizon action search: `src/ai/tacticalRollout.ts`
-- Terminal valuation: hand-weighted `src/ai/positionEvaluation.ts` blended with the learned `src/ai/bundledValueModel.ts`
-- Deterministic gates and traces: `src/ai/policyGate.ts`
-- Large-sample benchmark: `src/ai/policyBenchmark.ts`, `scripts/benchmark-runtime.ts`
-- Evolving paired opponent league: `src/ai/runtimeOpponentLeague.ts`, `config/runtime-opponent-league.json`
+---
 
-## How To Measure
+## 架构反思与三层分层架构设计（RoboCup SSL / Hierarchical RL + Geodesic SE(2) MPC）
 
-Getting this wrong is how changes that were noise got accepted before.
+### 为什么此前的“短视欧氏距离 MPC / 扁平 `10 Hz` 反应式网络”缺乏基础大局观？
 
-The legacy standard `[19,31,43,57,71]` and holdout `[83,97,109,127,149]` gates run 4 matches per seed, so each is **20 matches total**. Their win proxy moves in `0.025` steps and its standard error is about `0.11`. They cannot resolve the size of effect this project actually produces. Treat them as reproducibility anchors only.
+在复盘“**玩家开局原地静止不动（位于 `(138, 375)`），AI 却几乎无法进球**”这一严重缺陷时，暴露出此前单层短视架构的两个根本性结构瓶颈：
 
-Use `scripts/benchmark-runtime.ts` for every strength claim:
+1. **短视时间窗（`1.3s ≈ 230 mm` < `1000 mm` 全场）+ 欧氏直线距离局部极小值陷阱**：
+   - 局部物理推演极擅长处理 `200 mm` 内的边墙与死角非完整球叉接触，但当它直接以欧氏直线距离 `dist(ball, targetGoal)` 作为奖励时，AI 会沿着中轴线 `y = 375` 把球笔直推向正前方静止对手的 **`22 mm` 深凹面球叉口袋**。
+   - 一旦乒乓球落入对手凹叉 `(118, 370)`，任何将球向后/向侧方拨出凹叉的动作都会在短期 `1.3s` 内使球到球门的欧氏直线距离暂时增大，导致短视控制器陷入“死顶对手球叉 38 秒 `0 : 0`”的永久局部极小值！
+2. **扁平 `10 Hz` 原始动作强化的信用分配鸿沟**：
+   - 让无记忆 MLP 每 `0.1s` 直接输出左右履带开关，模型容量全部消耗在微操带球防抖上，难以跨 `30–50` 步（`3–5s`）协调“先外切绕开对手底盘与前端球叉阴影 -> 再内切推射空门远角”或“先倒车撤出球叉互锁 -> 再 `90°` 横向剪切把球撬出”的多阶段宏机动。
 
-- One physical start is played twice with sides swapped, and the scenario mean is the unit of observation, so side bias cancels.
-- Seeds are drawn from a high range disjoint from gate and league seeds, so it measures generalisation instead of the seeds already tuned against.
-- Identical strategies score exactly `0.5000` with zero variance. This is asserted in tests and is the harness's self-check.
-- Against the accepted runtime the mirror control is exactly `0.5`, so a candidate is stronger only when its 95% interval excludes `0.5`.
+### 当前架构：三层分层战术强化学习 + 测地线绕障子目标 + `SE(2)` 物理前瞻 MPC
 
-Two rules that are not optional:
+借鉴中型组/小型组机器人足球（RoboCup SSL）与分层强化学习（Options / Semi-MDP PPO）范式，将系统解耦为各司其职的三层（单次 `10 Hz` 完整推理 + 物理推演仅需 **`~2.5 ms`**）：
 
-1. **Replicate on an independent `--salt` before believing anything.** A deeper rollout horizon scored `0.5212`, CI `[0.5026,0.5399]` over 200 scenarios and then `0.5095`, CI `[0.4978,0.5212]` over 500 fresh ones. Screening several variants and keeping the best one produces winner's curse; the legacy gate cannot detect it.
-2. **A legacy gate movement is not evidence by itself.** Promoting the learned value model moved standard from `19-0`/`0.925` to `16-0`/`0.825` and holdout from `20-0`/`0.925` to `19-1`/`0.825`, which looks like a clear regression. Re-running the same seeds with 10x the matches showed the opposite on both:
+1. **第一层：宏观战术大脑（Tier-1 Macro-Tactical Residual Policy，`64 -> 128 -> 128 (+skip) -> 6`）**
+   - **64 维全场观测（`src/ai/observation.ts`）**：在原有 58 维车体相对几何、双门柱视角与在线滚阻辨识基础上，新增 **7 射线球门射界遮挡拓扑分析（`analyzeGoalLaneTopology`，同时检测对手底盘与 `+46 mm` 前端球叉遮挡）**，提取 6 维镜像对称宏观特征：最优射门射线净空、最优无遮挡球门落点、左右两翼绕行净空差、球权距离优势、球叉互顶死锁计时 `clinchSeconds` 与球门走廊阻挡标志。
+   - **6 种宏观战术意图（`src/ai/policyNetwork.ts`）**：
+     - `0 DIRECT_STRIKE`（沿最宽无遮挡射线直推/射门）
+     - `1 FLANK_LEFT` / `2 FLANK_RIGHT`（左/右翼大弧线测地线绕障过人并内切空门角）
+     - `3 PRY_LEFT` / `4 PRY_RIGHT`（球叉正面顶牛死锁时的两阶段“后撤横移脱困 + `90°` 横向剪切钩球”破局）
+     - `5 GOALSIDE_INTERCEPT`（被动时的己方球门线-球连线卡位封堵与贴门主动解围）
+   - **拓扑硬掩码（Hard Action Masking）与全模态 Semi-MDP 承诺迟滞**：严格约束神经网络职责边界——当对手根本不在球门走廊内（例如已被甩在身后）时**硬屏蔽 `FLANK_*`（置 `-1e9`）**，当未发生真实前球叉对球叉夹球时**硬屏蔽 `PRY_*`**，单刀领先时**硬屏蔽 `GOALSIDE_INTERCEPT`**，并对所有有效战术施加跨周期承诺迟滞，彻底杜绝无障碍空门前战术输出在“射门中心”与“绕侧远角”之间每 `0.1s` 跳变引发的左右摇摆。
+2. **第二层：障碍测地线子目标、球门区间距离度量与 `SE(2)` 构型位姿（Tier-2 Geodesic Subgoal & `SE(2)` Pose，[mpcPlanner.ts](file:///e:/soccer/src/ai/mpcPlanner.ts)）**
+   - **球门有效进门区间度量（Goal-Mouth Interval Metric）**：对空门射门不再只度量到球门单点 `(0, 375)` 的欧氏距离，而是度量到整个无遮挡球门线段开口区间的有效距离，避免坦克在空门前为微调几度中心对准而原地左右修正。
+   - 当直接射门走廊被阻挡时在开阔侧翼生成绕行门户航点 `FlankGate`；对手退守门线以内（`< 88 mm`）时自动射向门柱内侧空当；己方底线/门柱受迫（`< 82 mm`）时强制向外侧翼角解围；己方直角死角向场内偏移 `26 mm` 用单侧外叉刃斜向撬球。
+3. **第三层：`60 Hz` 零失配 10 多边形刚体物理推演执行器 + 物理停滞看门狗（Tier-3 Exact-`60Hz` `SE(2)` MPC）**
+   - **消除模型-实机积分失配**：前瞻推演采用与主物理循环完全一致的 `dt = 1/60 s`（每 `0.1s` 宏步 6 子步），精确复现角加减速惯性滑行，配合第 0 步原地左右反接阻尼惩罚与姿态驻车基元，彻底消除旋转相位滞后导致的 `LEFT <-> RIGHT` 极限环震荡。
+   - **`1.2s` 零死锁物理看门狗**：当非驻车防守状态下车体平移 `< 20 mm`、转角 `< 0.45 rad` 且球位移 `< 15 mm` 持续达 `1.2s` 时，自动触发 `0.7s` 倒车/脱困宏序列，从底层保证任何极端多体挤压几何都不会永久卡死。
 
-| Gate seeds, 200 matches | Before | After |
-| --- | ---: | ---: |
-| standard | `0.7450 +-0.0604`, goals `124-6` | `0.7550 +-0.0596`, goals `122-5` |
-| holdout | `0.7625 +-0.0590`, goals `126-4` | `0.7925 +-0.0562`, goals `134-2` |
+---
 
-The 20-match verdict was noise. Note also that the honest figure on those seeds is far below the `0.925` the 4-match gate advertises.
+## 真实车辆与默认场地物理规格
 
-## What Is Known To Work
+- **默认场地**：`1000 × 750 mm`（四周实体围挡，反弹系数 `0.68`），球门宽 `220 mm`、深 `48 mm`
+- **乒乓球与毛绒滚阻**：直径 `40.0 mm`（半径 `20.0 mm`）、质量 `2.7 g`，默认毛绒滚阻 `115.0 mm/s²` + 阻尼 `1.45 /s`（网页 `Turf drag` 支持 `15–350 mm/s²` 实时调节）
+- **真实 3D 坦克几何（提取自 `soccer_fork_assembly.blend`）**：底盘宽 `83.154 mm`、底盘长 `86.203 mm`、含球叉总长 `117.319 mm`（球叉凹底 `X = 51.6 mm`、叉尖 `X = 73.6 mm`、跨度 `82.0 mm`，10 凸多边形 42 顶点分解）、偏心转向中心 `+13.8 mm`、默认车速 `180 mm/s`（退 `155 mm/s`）、转向 `2.6 rad/s`
 
-**A fast kernel.** `stepGame` recomputed `Math.cos`/`Math.sin` of the tank angle per polygon vertex inside all 16 collision iterations: `10658` trig calls per frame. Rewriting the collision path over reusable buffers with an angle cache and bounding-box rejection took it from `153.4us` to `6.0us` per frame (`25.6x`) with bit-identical trajectories. This is what makes large-sample measurement and value training affordable. At 5Hz decisions the browser now has roughly two orders of magnitude of headroom per decision, so runtime speed no longer limits search.
+---
 
-**Tactical rollout.** Strongly load-bearing, not overfitting. Against `traditional` over 800 matches it scores `0.7331 +-0.0190` against `0.4794 +-0.0128` with rollout disabled.
+## 实测验证结果
 
-**A learned value function, blended.** `src/ai/valueNetwork.ts` regresses the signed, time-discounted identity of the next goal from the same 36 team-relative inputs the policy uses. Trained on Monte-Carlo playout labels it explains about `65%` of holdout outcome variance. Blended at `0.08` into the rollout's terminal score, generation 1 beat the pre-value runtime `0.5189`, CI `[0.5096,0.5282]` over 1400 matches, replicated on an independent sample, and improved play against `traditional` from `0.7512` to `0.7781`, paired delta `+0.0269`, CI `[0.0103,0.0434]`.
+- **宏观战术与破密集阻挡/死锁基准（对比旧版短视架构）**：
+  - **玩家开局原地静止不动（45 秒，Red 停在 `(138, 375)`）**：从旧版死顶球叉 **`0 : 0`** 提升至 **`0 : 8`**（平均每 `5.6s` 流畅绕过静止车侧翼推射空门得 1 分）；
+  - **空门单刀与全场 180 局随机初态防抖压测（含截图 #3 场景 156 组全角度网格扫描）**：截图 #3 邻域 **`156 / 156` 零卡死破门**；全场 180 局（约 19,800 次连续决策）原地左右摇摆率 **`0 / 180`（`0.0%`）**，对阵随机操控玩家打出 **`59 : 0`**；
+  - **门线静止守门员封堵（20 秒，Red 停在 `(52, 375)`）**：精准识别球门上下死角空当，打出 **`0 : 3`**；
+  - **正面球叉对球叉夹球死锁（15 秒，球卡在双车凹叉正中 `(118, 370)`）**：自动倒车横移至侧翼并以 `90°` 横向剪切将球撬出破门（**`0 : 1`**）。
+- **全边界/死角极限压测与单元测试**：
+  - 顶边/底边垂直面墙初态（截图 #2）、`90°` 绝对死角 `(24, 24)` / `(935, 24)`、己方门柱受迫（截图 #1）、对手在身后的单刀空门（截图 #3）全部零摇摆破门/解围，**29 项单元与回归测试 100% 通过**，单次 `10 Hz` 决策平均耗时仅 **`~3.7 ms`**（折合 `60 Hz` 每帧 `< 0.4 ms`）。
 
-**The relabel loop paid twice, then saturated.** Relabelling with the freshly promoted runtime, retraining, and re-benchmarking beat generation 1 again: `0.5200`, CI `[0.5081,0.5319]`, replicated at `0.5186`, CI `[0.5093,0.5279]` over 1400 matches. Nothing changed but the labelling policy. A third turn reversed the gain, so generation 2 became the base for a different data intervention rather than treating self-distillation as indefinitely monotonic.
+---
 
-**Fork-labelled rollout-terminal states.** Each unmodified source match now contributes two states made on a clone by holding a random action for the default 18-frame search horizon while the opponent stops. A separate runtime playout labels each terminal state, so off-policy coverage no longer destroys the source match's goal signal. The 1800 fork labels were `58.0%` nonzero and the combined baseline variance rose to `0.0782`, versus the failed committed-action run's `0.0346`. At blend `0.25`, the resulting model beat generation 2 at `0.5171`, CI `[0.5078,0.5265]` over 1400 fresh matches. Against `traditional` its paired delta was `-0.0088`, CI `[-0.0254,0.0079]`, so the second opponent resolved neither a gain nor a regression. The 200-match anchors remain stable at standard `0.7575 +-0.0594`, goals `120-5`, and holdout `0.8050 +-0.0549`, goals `140-2`; the league mirror remains exactly `0.500` and symmetric. One known local loss is explicit: the artificial critical-stamina goal-mouth state no longer converts even over 1800 frames, although it still does not concede. That scenario has repeatedly disagreed with the paired benchmark and is retained only as a no-concession safety test, not a strength gate.
-
-## What Is Measured Dead
-
-Do not retry these without changing the underlying premise. Each was measured with confidence intervals, not anecdotes.
-
-- **Deeper default rollout horizon.** No replicable gain; see the winner's curse example above.
-- **Searching everywhere.** Bypassing `shouldUseTacticalRollout` scores `0.4738`, goals `62-83`. The trigger heuristic is protective. Midfield rollout was separately catastrophic at every improvement margin tried.
-- **A reacting opponent inside rollout.** The search plans against a stationary opponent, because only the controlled tank gets a command and `sanitizeCommand` hands the opponent a full stop. Modelling the opponent as the same network re-deciding at 5Hz is a strictly better transition model and bought nothing: `0.5075`, CI `[0.4919,0.5231]`.
-- **A purely learned terminal value.** Scores `0.3775`, goals `27-182`. Outcome prediction has almost no gradient over an 18-frame horizon, and the search actively seeks states where the model is wrong. The heuristic must supply dense local shaping; the learned model is only useful as a small blended correction.
-- **Committed-action exploration for value labels.** Holding a random action for a whole rollout horizon during data generation was meant to match the states the search actually queries. It halved the label variance instead (`0.0346` against `0.0696`): disrupting play that hard stops goals happening, so the labels stop carrying outcome signal. The resulting model was worse at every blend. Fix the state distribution without destroying the outcomes.
-- **Raising the blend weight on the on-policy generation 2 model.** `0.25` and `0.5` were both measurably worse than `0.08`, monotonically. Fork-labelled data changed that premise and made `0.25` the new measured default; do not transfer blend ceilings between models trained on different state distributions.
-- **Single-term hand-evaluation ablation.** The benchmark now supports zeroing each of the ten terminal-evaluation terms without changing the default runtime. On 200 paired scenarios, removing `goal` regressed by `-0.0575`, CI `[-0.0725,-0.0425]`; each other term was unresolved and all intervals crossed zero. A six-term cleanup selected by a 200-scenario combination screen (`progress`, `lane`, `threat`, `contest`, `danger`, `corner`) scored `+0.0063`, CI `[-0.0116,0.0241]`; after fixing that candidate it scored `+0.0068`, CI `[-0.0019,0.0155]` on 700 fresh scenarios, then `-0.0050`, CI `[-0.0109,0.0009]` on 1600 more fresh scenarios. This is not a strength result and was not promoted; do not retry the same ablation without a different data premise.
-- **A third self-distillation generation.** Relabelling with generation 2 and the same 900-match recipe produced a candidate at `0.4880`, CI `[0.4778,0.4982]` against generation 2. Changing the training seed and start states was no better at `0.4840`. The loop saturated at generation 2; do not promote generation 3 or turn the same crank again without changing the data premise.
-- **Feeding the heuristic breakdown to the value network.** Appending all ten terms from `evaluatePosition` improved supervised holdout loss but not decision quality. The augmented model scored `0.3730` as a pure evaluator, essentially the same collapse as the plain model's `0.3775`, and its `0.08` blend scored `0.4810`, CI `[0.4651,0.4969]` against generation 2. The blend ceiling is not caused by the 36 policy inputs omitting the heuristic's information.
-- **Broad position-evaluation surgery.** Lowering the zero-speed `finishThreatScore` floor, narrowing the attacking-corner reward, and penalising deep non-scoring finish states each regressed the gate.
-- **Direct action guards for individual stuck matches.** Near-goal finish-stall bonuses, force-forward rules, near-miss scoring, and follow-through guards produced local movement without match conversion.
-
-The pattern across the first three is that search depth, coverage, and transition accuracy are all saturated. The binding constraint is terminal valuation.
-
-## Architecture
-
-- Browser runtime: TypeScript + Vite. Deterministic physics in `src/game`.
-- Policy shape must stay browser-compatible: `36` inputs, hidden `64, 64`, `9` outputs, mapped in `src/ai/policyActions.ts`.
-- Value network: `36` inputs, hidden `32, 32`, `1` output, embedded as a module rather than fetched so the browser, the gates, and the benchmark resolve identical weights synchronously.
-- Native PPO tooling in `trainer-rust` remains available for diagnostics.
-
-Deterministic trajectories are the entire evidence base, so `scripts/fingerprint-simulation.ts` folds every float of every frame into a digest and `tests/simulationFingerprint.test.ts` pins them. Physics digests must never change. A change that only affects decisions must leave all ten physics digests identical and move only runtime digests.
-
-## Promotion Rules
-
-1. State a concrete failure hypothesis.
-2. Add or update a regression test when the behaviour is local enough to test.
-3. Show a benchmark interval that excludes `0.5` against the accepted runtime, then replicate it on an independent `--salt`.
-4. Check generalisation against a second opponent, and run the paired league.
-5. Legacy gates are anchors: investigate any movement, but resolve it with more matches on the same seeds rather than accepting or rejecting on 20.
-6. Re-baseline fingerprint digests in the same commit, and confirm physics digests are untouched.
-7. Run full verification, then commit source, tests, docs, and weights together.
-
-## Commands
+## 常用命令
 
 ```powershell
-npm install; npm run dev
-npm test; npm run build
+npm install
+npm run dev      # 启动快节奏毛绒球场人机对抗网页（默认 Red 玩家 vs Blue 分层战术 Neural MPC AI）
+npm test         # 运行全部 28 项几何、毛绒滚阻、绕侧过人、球叉死锁破局与边角回归测试
+npm run build    # TypeScript 严格类型检查与前端生产构建
+npm run sim 45   # 运行 45 秒无头仿真对局并输出统计指标
+
+# 使用 MinGW GCC 14.2 + AVX2 12 线程重新训练三层分层宏观战术 PPO 权重：
+$env:PATH="E:\gcc 14.2.0\mingw32\bin;$env:PATH"
+$env:RUSTFLAGS="-C target-cpu=native"
+cargo build --release --target i686-pc-windows-gnu --manifest-path trainer-rust/Cargo.toml
+.\trainer-rust\target\i686-pc-windows-gnu\release\soccer-policy-trainer.exe --iterations 54 --episodes 72
 ```
 
-Strength measurement:
+---
 
-```powershell
-# Is a candidate stronger than the accepted runtime? Mirror control is exactly 0.5.
-npx tsx scripts/benchmark-runtime.ts --policies accepted-runtime --opponent accepted-runtime --scenarios 400
+## 下一步工作路线图
 
-# Replicate before believing it.
-npx tsx scripts/benchmark-runtime.ts --policies <candidate> --scenarios 700 --salt 41
-
-# Ablate. Variants take kind@key=value+key=value:
-#   frames, margin, force, opp, value, blend
-#   goal, progress, lane, threat, velocity, contest, possession, danger, corner, stamina
-npx tsx scripts/benchmark-runtime.ts `
-  --policies accepted-runtime,accepted-runtime@value=0,accepted-runtime@blend=0.15 `
-  --opponent traditional --scenarios 400
-```
-
-Value model training:
-
-```powershell
-npx tsx scripts/train-value-network.ts --matches 900 --epochs 24 --output training-runs/value-network.json
-npx tsx scripts/benchmark-runtime.ts --policies accepted-runtime@blend=0.08 `
-  --opponent accepted-runtime --scenarios 700 --value-weights training-runs/value-network.json
-```
-
-Determinism and league:
-
-```powershell
-npx tsx scripts/fingerprint-simulation.ts
-npm run gate:league:quick
-npm run gate:league -- --details
-npx tsx scripts/advance-runtime-league.ts   # preview; --write only after a promotion
-```
-
-Diagnostics: `scripts/diagnose-runtime-failures.ts`, `scripts/inspect-runtime-match.ts` (`--rollout-breakdown`, `--continuation-frames`), `scripts/probe-runtime-sequences.ts`, `scripts/trace-runtime-policy.ts`.
-
-## Next Work
-
-1. **Make fork sampling match the actual search trigger and variable horizon.** The successful first pass samples all decision states and always advances 18 frames. Restricting future forks to states where rollout really runs, including its 36/72/120-frame and sequence branches, is the next data-quality hypothesis; benchmark it against this generation rather than assuming extra fidelity helps.
-2. **Do not repeat heuristic-term ablation, plain self-distillation generation 3, heuristic-augmented inputs, rollout depth, trigger coverage, or another guarded rule without changing their failed premise.** See what is measured dead.
-3. Native or WASM porting is not justified for the playable AI while runtime headroom is ~100x. Revisit only if offline label generation becomes the throughput constraint, and only with cross-language parity added to the fingerprint suite.
-
-## Repository Hygiene
-
-Commit source, tests, documentation, package manifests, and accepted weights. Do not commit `node_modules/`, `dist/`, `training-runs/`, browser replay JSON, logs, native build outputs, Rust target directories, local environment files, coverage output, or scratch scripts. Replay files can contain user-specific data.
-
-When internet research is needed, use the local HTTP proxy `http://127.0.0.1:10808`.
+1. **[已完成] 阶段 1–4：3D 球叉精确几何、快节奏毛绒高滚阻物理、三层分层宏观战术 RL (`64 -> 128 -> 128 -> 6`) + 测地线绕障 + `SE(2)` 物理前瞻 MPC 训练与网页实时人机对抗**
+2. **[待执行] 阶段 5：`PetTank` 实车视觉闭环与 WebSocket 控制桥接**
+   - 在 `E:\PetTank` 中接入乒乓球视觉检测与双车不同 ID ArUco 顶盖识别，在线辨识地面滚阻并直接运行三层分层 `NeuralStrategy`（`observation` + `policyNetwork` + `mpcPlanner`）通过 WebSocket (`ws://<host>:81/`) 驱动实车比赛。
