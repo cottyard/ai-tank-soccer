@@ -83,7 +83,7 @@ export function analyzeGoalLaneTopology(
   const attackSign = team === 'red' ? 1 : -1;
   const targetGoal = targetGoalForTeam(config, team);
   const opponent = state.tanks.find((cand) => cand.team !== team);
-  const safeHalf = Math.max(20, targetGoal.width * 0.5 - ball.radius - 6);
+  const safeHalf = Math.max(18, targetGoal.width * 0.5 - ball.radius - 6);
 
   if (!opponent) {
     const halfW = config.fieldWidth * 0.5;
@@ -98,16 +98,25 @@ export function analyzeGoalLaneTopology(
     };
   }
 
+  const oppGoalieZone = Math.max(76, opponent.chassisLength * 0.95 + 6);
   const oppDistGoalX = (targetGoal.x - opponent.position.x) * attackSign;
-  const oppOnGoalLine = oppDistGoalX < 88;
+  const oppOnGoalLine = oppDistGoalX < oppGoalieZone;
   const oppForkCenter: Vec2 = {
-    x: opponent.position.x + Math.cos(opponent.angle) * (46 * opponent.spec.geometryScale),
-    y: opponent.position.y + Math.sin(opponent.angle) * (46 * opponent.spec.geometryScale)
+    x: opponent.position.x + Math.cos(opponent.angle) * (52 * opponent.spec.geometryScale),
+    y: opponent.position.y + Math.sin(opponent.angle) * (52 * opponent.spec.geometryScale)
   };
-  // Outfield blockers (>= 88mm off goal line) have room behind them to flank wide outside fork tips;
-  // goal-line goalkeepers (< 88mm) have no space behind them, so shoot into any open corner ray!
+  // Outfield blockers have room behind them to flank wide outside fork tips; scale corridor margin
+  // to both field width and goal width so narrow goals/compact tables open wing shots smoothly.
+  const outfieldMargin = clamp(
+    Math.min(config.fieldWidth * 0.145, targetGoal.width * 0.36) -
+      opponent.chassisWidth * 0.5 -
+      ball.radius +
+      14,
+    12,
+    23
+  );
   const blockThreshold =
-    opponent.chassisWidth * 0.5 + ball.radius + (oppOnGoalLine ? 4 : 15);
+    opponent.chassisWidth * 0.5 + ball.radius + (oppOnGoalLine ? 4 : outfieldMargin);
 
   let bestClearance = -1;
   let bestScore = Number.NEGATIVE_INFINITY;
@@ -145,9 +154,9 @@ export function analyzeGoalLaneTopology(
   const oppInGoalCorridor =
     oppBetweenX &&
     Math.abs(opponent.position.y - ball.position.y) <
-      Math.max(150, targetGoal.width * 0.65);
+      Math.max(opponent.chassisWidth * 1.75, targetGoal.width * 0.68);
 
-  const wallMargin = 58;
+  const wallMargin = Math.max(44, opponent.chassisWidth * 0.55 + 12);
   const topRoom = Math.max(0, Math.min(opponent.position.y, oppForkCenter.y) - wallMargin);
   const botRoom = Math.max(
     0,
@@ -158,9 +167,10 @@ export function analyzeGoalLaneTopology(
   const leftFlankRoom = attackSign > 0 ? topRoom : botRoom;
   const rightFlankRoom = attackSign > 0 ? botRoom : topRoom;
 
-  // Prefer wing with more space around opponent, biased slightly toward ball's current side
-  const ballBiasTop = (config.fieldWidth * 0.5 - ball.position.y) * 0.18;
-  const preferredFlankWorldY: -1 | 1 = topRoom + ballBiasTop >= botRoom ? -1 : 1;
+  // Prefer wing with more space around opponent, biased slightly toward ball's current side (100% 180-deg symmetric)
+  const ballBiasLeft = (config.fieldWidth * 0.5 - ball.position.y) * attackSign * 0.18;
+  const preferAttackLeft = leftFlankRoom + ballBiasLeft >= rightFlankRoom;
+  const preferredFlankWorldY: -1 | 1 = (preferAttackLeft ? -attackSign : attackSign) as -1 | 1;
 
   return {
     bestRayClearance: bestClearance,

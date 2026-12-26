@@ -4,9 +4,18 @@ import { AI_HZ, PHYSICS_HZ, simulateMatch } from '../src/game/match';
 import { resolveArenaConfig } from '../src/game/model';
 
 const seconds = Number(process.argv[2] ?? '45');
+const fieldLengthArg = process.argv[3] ? Number(process.argv[3]) : undefined;
+const fieldWidthArg = process.argv[4] ? Number(process.argv[4]) : undefined;
+const goalWidthArg = process.argv[5] ? Number(process.argv[5]) : undefined;
 const frames = Math.max(1, Math.round(seconds * PHYSICS_HZ));
 
-const arenaConfig = resolveArenaConfig();
+const arenaConfig = resolveArenaConfig({
+  ...(fieldLengthArg ? { fieldLength: fieldLengthArg } : {}),
+  ...(fieldWidthArg ? { fieldWidth: fieldWidthArg } : {}),
+  ...(goalWidthArg
+    ? { leftGoal: { width: goalWidthArg }, rightGoal: { width: goalWidthArg } }
+    : {})
+});
 const result = simulateMatch({
   red: traditionalStrategy,
   blue: createNeuralStrategy(),

@@ -133,18 +133,28 @@ describe('PetTank real-world kinematics, latency, and configurable arena goals',
     expect(red.telemetry.activeMotorSeconds).toBeCloseTo(12, 2);
   });
 
+  it('uses the 900x600 mm arena with centered 200 mm goals as the canonical default', () => {
+    expect(DEFAULT_ARENA_CONFIG.fieldLength).toBe(900);
+    expect(DEFAULT_ARENA_CONFIG.fieldWidth).toBe(600);
+    expect(DEFAULT_ARENA_CONFIG.leftGoal.width).toBe(200);
+    expect(DEFAULT_ARENA_CONFIG.rightGoal.width).toBe(200);
+    expect(DEFAULT_ARENA_CONFIG.leftGoal.centerY).toBe(DEFAULT_ARENA_CONFIG.fieldWidth / 2);
+    expect(DEFAULT_ARENA_CONFIG.rightGoal.centerY).toBe(DEFAULT_ARENA_CONFIG.fieldWidth / 2);
+  });
+
   it('models high-drag plush velvet turf vs low-friction hard floor accurately', () => {
     expect(DEFAULT_ARENA_CONFIG.ballRollingFriction).toBeGreaterThanOrEqual(100);
 
     // 1) Default plush velvet turf: a 220 mm/s ping-pong ball decelerates rapidly (< 105 mm roll)
     const plushState = createInitialState();
+    const plushStartX = plushState.config.fieldLength * 0.3;
     plushState.tanks = [];
-    plushState.ball.position = { x: 300, y: 375 };
+    plushState.ball.position = { x: plushStartX, y: plushState.config.fieldWidth * 0.5 };
     plushState.ball.velocity = { x: 220, y: 0 };
     for (let i = 0; i < 180; i += 1) {
       stepGame(plushState, {}, DT);
     }
-    const plushRoll = plushState.ball.position.x - 300;
+    const plushRoll = plushState.ball.position.x - plushStartX;
     const predictedPlush = estimateBallStopDistance(
       220,
       plushState.config.ballRollingFriction,
@@ -160,13 +170,14 @@ describe('PetTank real-world kinematics, latency, and configurable arena goals',
       ballRollingFriction: 22,
       ballDampingPerSecond: 0.36
     });
+    const slickStartX = slickState.config.fieldLength * 0.3;
     slickState.tanks = [];
-    slickState.ball.position = { x: 300, y: 375 };
+    slickState.ball.position = { x: slickStartX, y: slickState.config.fieldWidth * 0.5 };
     slickState.ball.velocity = { x: 220, y: 0 };
     for (let i = 0; i < 360; i += 1) {
       stepGame(slickState, {}, DT);
     }
-    const slickRoll = slickState.ball.position.x - 300;
+    const slickRoll = slickState.ball.position.x - slickStartX;
     expect(slickRoll).toBeGreaterThan(plushRoll * 3);
     expect(slickRoll).toBeGreaterThan(260);
   });

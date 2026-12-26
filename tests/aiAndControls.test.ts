@@ -101,9 +101,10 @@ describe('64-dim macro-tactical & friction-adaptive observation + Hierarchical T
         ballRollingFriction: trueFriction,
         ballDampingPerSecond: ballDampingForFriction(trueFriction)
       });
-      state.tanks[0].position = { x: 140, y: 140 };
-      state.tanks[1].position = { x: 860, y: 610 };
-      state.ball.position = { x: 320, y: 375 };
+      const { fieldLength: L, fieldWidth: W } = state.config;
+      state.tanks[0].position = { x: 110, y: 95 };
+      state.tanks[1].position = { x: L - 110, y: W - 95 };
+      state.ball.position = { x: L * 0.32, y: W * 0.5 };
       state.ball.velocity = { x: 280, y: 0 };
 
       let hist = createInitialHistoryState();
@@ -155,9 +156,10 @@ describe('64-dim macro-tactical & friction-adaptive observation + Hierarchical T
 
   it('detects direct goal-lane obstruction when an opponent blocks the centerline', () => {
     const state = createInitialState();
-    state.tanks[0].position = { x: 138, y: 375 };
+    const cy = state.config.leftGoal.centerY;
+    state.tanks[0].position = { x: 138, y: cy };
     state.tanks[0].angle = 0;
-    state.ball.position = { x: 265, y: 375 };
+    state.ball.position = { x: 265, y: cy };
 
     const topo = analyzeGoalLaneTopology(state, 'blue');
     expect(topo.directLaneBlocked).toBe(true);
@@ -169,11 +171,13 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
   it('drives straight through and scores without oscillating when opponent is behind (Screenshot #3)', () => {
     for (const startAngle of [-3.0, -2.5, -1.5, 0, 0.5, 2.65, 3.0]) {
       const state = createInitialState();
-      state.tanks[0].position = { x: 492, y: 438 };
+      const { fieldLength: L, fieldWidth: W, leftGoal } = state.config;
+      const cy = leftGoal.centerY;
+      state.tanks[0].position = { x: Math.min(L - 140, 460), y: Math.min(W - 90, cy + 65) };
       state.tanks[0].angle = 2.98;
-      state.tanks[1].position = { x: 300, y: 235 };
+      state.tanks[1].position = { x: 290, y: Math.max(90, cy - 110) };
       state.tanks[1].angle = startAngle;
-      state.ball.position = { x: 198, y: 272 };
+      state.ball.position = { x: 195, y: Math.max(75, cy - 75) };
       state.ball.velocity = { x: 0, y: 0 };
 
       const blue = createNeuralStrategy();
@@ -216,11 +220,12 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
   it('disengages laterally and scores out of a deadlocked fork-to-fork sandwich clinch', () => {
     const idleRed = { name: 'idle-clinch', decide: idleCommands };
     const state = createInitialState();
-    state.tanks[0].position = { x: 44, y: 371 };
+    const cy = state.config.leftGoal.centerY;
+    state.tanks[0].position = { x: 44, y: cy - 4 };
     state.tanks[0].angle = 0;
-    state.tanks[1].position = { x: 190, y: 372 };
+    state.tanks[1].position = { x: 190, y: cy - 3 };
     state.tanks[1].angle = Math.PI;
-    state.ball.position = { x: 118, y: 370 };
+    state.ball.position = { x: 118, y: cy - 5 };
     state.ball.velocity = { x: 0, y: 0 };
 
     const result = simulateMatch({
@@ -234,10 +239,10 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
     expect(result.state.score.blue).toBeGreaterThanOrEqual(1);
   });
 
-  it('shoots past a stationary goal-line goalkeeper parked at (52, 375)', () => {
+  it('shoots past a stationary goal-line goalkeeper parked on the goal centerline', () => {
     const idleRed = { name: 'idle-goalie', decide: idleCommands };
     const state = createInitialState();
-    state.tanks[0].position = { x: 52, y: 375 };
+    state.tanks[0].position = { x: 52, y: state.config.leftGoal.centerY };
     state.tanks[0].angle = 0;
 
     const result = simulateMatch({
@@ -250,14 +255,14 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
     expect(result.state.score.red).toBe(0);
     expect(result.state.score.blue).toBeGreaterThanOrEqual(1);
   });
+
   it('scoops and scores a top-edge ball even when initially facing straight into the top wall (Screenshot #2)', () => {
     const idleRed = { name: 'idle', decide: idleCommands };
     const state = createInitialState({ redPresent: false });
-    // Exact Screenshot #2 failure configuration: ball at (420, 26) along top wall,
-    // Blue facing straight UP (-1.50 rad) at (495, 118) where naive forward rams 73.6mm fork into y=0.
-    state.tanks[0].position = { x: 495, y: 118 };
+    const L = state.config.fieldLength;
+    state.tanks[0].position = { x: L * 0.5, y: 118 };
     state.tanks[0].angle = -1.5;
-    state.ball.position = { x: 420, y: 26 };
+    state.ball.position = { x: L * 0.42, y: 26 };
     state.ball.velocity = { x: 0, y: 0 };
 
     const result = simulateMatch({
@@ -271,7 +276,7 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
     expect(result.state.score.blue).toBeGreaterThanOrEqual(1);
   });
 
-  it('extracts and scores a ball wedged in a 90-degree attacking dead corner (24, 24) and near right-top corner (935, 24)', () => {
+  it('extracts and scores a ball wedged in a 90-degree attacking dead corner and near defending top-right corner', () => {
     const idleRed = { name: 'idle', decide: idleCommands };
 
     // 1) Attacking 90-deg corner (24, 24) outside top goalpost
@@ -288,11 +293,12 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
     });
     expect(cornerRes.state.score.blue).toBeGreaterThanOrEqual(1);
 
-    // 2) Top wall near right corner (935, 24) where there is no x > 1000 space behind the ball
+    // 2) Top wall near right corner (L - 65, 24) where there is no x > L space behind the ball
     const tightRightState = createInitialState({ redPresent: false });
-    tightRightState.tanks[0].position = { x: 880, y: 125 };
+    const L = tightRightState.config.fieldLength;
+    tightRightState.tanks[0].position = { x: L - 120, y: 125 };
     tightRightState.tanks[0].angle = -1.2;
-    tightRightState.ball.position = { x: 935, y: 24 };
+    tightRightState.ball.position = { x: L - 65, y: 24 };
 
     const tightRightRes = simulateMatch({
       red: idleRed,
@@ -305,11 +311,18 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
 
   it('breaks out of the own-goalpost endwall pin (Screenshot #1) without oscillating or own-goaling', () => {
     const state = createInitialState();
-    state.tanks[0].position = { x: 880, y: 565 };
+    const { fieldLength: L, fieldWidth: W, rightGoal } = state.config;
+    const bottomPostY = rightGoal.centerY + rightGoal.width * 0.5;
+    const blueStart = { x: L - 120, y: bottomPostY - 50 };
+    const ballStart = {
+      x: L - state.ball.radius,
+      y: Math.min(W - state.ball.radius - 6, bottomPostY + 20)
+    };
+    state.tanks[0].position = { x: L - 120, y: Math.min(W - 55, bottomPostY + 78) };
     state.tanks[0].angle = 0;
-    state.tanks[1].position = { x: 880, y: 435 };
+    state.tanks[1].position = { ...blueStart };
     state.tanks[1].angle = -Math.PI / 2;
-    state.ball.position = { x: 980, y: 505 };
+    state.ball.position = { ...ballStart };
     state.ball.velocity = { x: 0, y: 0 };
 
     const idleRed = { name: 'idle', decide: idleCommands };
@@ -322,8 +335,14 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
 
     const endBlue = result.state.tanks[1];
     const endBall = result.state.ball;
-    const blueDisplacement = Math.hypot(endBlue.position.x - 880, endBlue.position.y - 435);
-    const ballDisplacement = Math.hypot(endBall.position.x - 980, endBall.position.y - 505);
+    const blueDisplacement = Math.hypot(
+      endBlue.position.x - blueStart.x,
+      endBlue.position.y - blueStart.y
+    );
+    const ballDisplacement = Math.hypot(
+      endBall.position.x - ballStart.x,
+      endBall.position.y - ballStart.y
+    );
 
     expect(result.state.score.red).toBe(0);
     expect(blueDisplacement).toBeGreaterThan(30);
@@ -337,7 +356,7 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
       ballDampingPerSecond: 0.36
     });
     const slickGoalY = slickState.config.rightGoal.centerY;
-    slickState.tanks[0].position = { x: 760, y: slickGoalY };
+    slickState.tanks[0].position = { x: slickState.config.fieldLength - 240, y: slickGoalY };
     slickState.tanks[0].angle = 0;
     slickState.ball.position = { x: slickState.config.fieldLength - 105, y: slickGoalY };
     slickState.ball.velocity = { x: 155, y: 0 };
@@ -351,7 +370,7 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
       ballDampingPerSecond: 1.82
     });
     const plushGoalY = plushState.config.rightGoal.centerY;
-    plushState.tanks[0].position = { x: 760, y: plushGoalY };
+    plushState.tanks[0].position = { x: plushState.config.fieldLength - 240, y: plushGoalY };
     plushState.tanks[0].angle = 0;
     plushState.ball.position = { x: plushState.config.fieldLength - 105, y: plushGoalY };
     plushState.ball.velocity = { x: 155, y: 0 };
@@ -391,13 +410,43 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
     expect(slickShiftedResult.state.score.red).toBeGreaterThanOrEqual(1);
   });
 
+  it('generalizes across compact (760x520), canonical (900x600), legacy (1000x750), and large (1220x820) arenas without reconfiguration', () => {
+    const idleOpponent = { name: 'idle', decide: idleCommands };
+    const arenas = [
+      { fieldLength: 760, fieldWidth: 520, goalWidth: 170 },
+      { fieldLength: 900, fieldWidth: 600, goalWidth: 200 },
+      { fieldLength: 1000, fieldWidth: 750, goalWidth: 220 },
+      { fieldLength: 1220, fieldWidth: 820, goalWidth: 240 }
+    ];
+
+    for (const spec of arenas) {
+      const res = simulateMatch({
+        red: idleOpponent,
+        blue: createNeuralStrategy(),
+        frames: PHYSICS_HZ * 18,
+        arenaConfig: {
+          fieldLength: spec.fieldLength,
+          fieldWidth: spec.fieldWidth,
+          leftGoal: { width: spec.goalWidth },
+          rightGoal: { width: spec.goalWidth }
+        }
+      });
+      expect(res.state.score.red).toBe(0);
+      expect(
+        res.state.score.blue,
+        `blocker bypass on ${spec.fieldLength}x${spec.fieldWidth} goal=${spec.goalWidth}`
+      ).toBeGreaterThanOrEqual(1);
+    }
+  });
+
   it('steers away rather than ramming forward when an opponent blocks directly off-ball', () => {
     const state = createInitialState();
-    state.tanks[0].position = { x: 350, y: 300 };
+    const { fieldLength: L, fieldWidth: W } = state.config;
+    state.tanks[0].position = { x: L * 0.35, y: W * 0.42 };
     state.tanks[0].angle = 0;
-    state.tanks[1].position = { x: 350 + 135, y: 300 };
+    state.tanks[1].position = { x: L * 0.35 + 135, y: W * 0.42 };
     state.tanks[1].angle = Math.PI;
-    state.ball.position = { x: 700, y: 480 };
+    state.ball.position = { x: L * 0.72, y: W * 0.72 };
 
     expect(createNeuralStrategy().decide(state, 'red')['red-0']).not.toEqual(FORWARD);
     expect(traditionalStrategy.decide(state, 'red')['red-0']).not.toEqual(FORWARD);

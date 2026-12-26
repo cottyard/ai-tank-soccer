@@ -187,7 +187,7 @@ app.innerHTML = `
             </div>
             <div class="metric">
               <span class="metric-label">Arena</span>
-              <span class="metric-value" id="arena-size">900×600</span>
+              <span class="metric-value" id="arena-size">${DEFAULT_ARENA_CONFIG.fieldLength}×${DEFAULT_ARENA_CONFIG.fieldWidth}</span>
             </div>
             <div class="metric">
               <span class="metric-label">Red motor duty</span>

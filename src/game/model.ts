@@ -233,16 +233,16 @@ export const DEFAULT_VEHICLE_CONFIG: VehicleConfig = {
 };
 
 export const DEFAULT_ARENA_CONFIG: ArenaConfig = {
-  fieldLength: 1000,
-  fieldWidth: 750,
+  fieldLength: 900,
+  fieldWidth: 600,
   leftGoal: {
-    centerY: 375,
-    width: 220,
+    centerY: 300,
+    width: 200,
     depth: 48
   },
   rightGoal: {
-    centerY: 375,
-    width: 220,
+    centerY: 300,
+    width: 200,
     depth: 48
   },
   ballRadius: 20,
