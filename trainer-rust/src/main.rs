@@ -43,7 +43,11 @@ const DEFAULT_PLUSH_DAMPING: f64 = 1.45;
 const EPSILON: f64 = 0.0001;
 const COLLISION_ITERATIONS: usize = 14;
 const POSITION_SLOP: f64 = 0.005;
-const TANK_TANK_RESTITUTION: f64 = 0.05;
+const TANK_TANK_RESTITUTION: f64 = 0.02;
+const TANK_CONTACT_FRICTION: f64 = 0.28;
+const TRACK_KINETIC_TRACTION_MU: f64 = 0.56;
+const TRACK_STATIC_HOLD_MU: f64 = 0.82;
+const IMPACT_JOLT_SPEED_THRESHOLD: f64 = 52.0;
 const TANK_BALL_RESTITUTION: f64 = 0.32;
 const TANK_WALL_RESTITUTION: f64 = 0.05;
 const BOUNDS_REJECT_GUARD: f64 = 1e-6;
@@ -260,6 +264,7 @@ struct TankTelemetry {
     track_effort_seconds: f64,
     command_switches: u32,
     wall_stall_seconds: f64,
+    track_slip_seconds: f64,
     opponent_collisions: u32,
     opponent_collision_impulse: f64,
     fault_collision_impulse: f64,
@@ -673,11 +678,27 @@ fn step_game_iters(
     let mut pair_impulse = 0.0_f64;
     let mut tank0_toward = 0.0_f64;
     let mut tank1_toward = 0.0_f64;
+    let mut clamped_any_wall = false;
+    let pre_kin: [(f64, f64, f64); 2] = [
+        state
+            .tanks
+            .first()
+            .map(|t| (t.velocity.x, t.velocity.y, t.angular_velocity))
+            .unwrap_or((0.0, 0.0, 0.0)),
+        state
+            .tanks
+            .get(1)
+            .map(|t| (t.velocity.x, t.velocity.y, t.angular_velocity))
+            .unwrap_or((0.0, 0.0, 0.0)),
+    ];
 
     for iter in 0..col_iters {
         let cfg = state.config;
         for tank in &mut state.tanks {
             let clamped = enforce_tank_bounds(tank, &cfg);
+            if clamped {
+                clamped_any_wall = true;
+            }
             if iter == 0
                 && clamped
                 && (tank.last_applied_cmd.left != 0 || tank.last_applied_cmd.right != 0)
@@ -689,7 +710,8 @@ fn step_game_iters(
         }
 
         if state.tanks.len() == 2 {
-            let (hit, max_norm_spd, t0_fault, t1_fault) = resolve_tank_pair(&mut state.tanks);
+            let (hit, max_norm_spd, t0_fault, t1_fault) =
+                resolve_tank_pair(&mut state.tanks, pre_kin, iter);
             if hit {
                 collided_pair = true;
                 pair_impulse = pair_impulse.max(max_norm_spd);
@@ -712,6 +734,24 @@ fn step_game_iters(
         state.tanks[1].telemetry.opponent_collisions += 1;
         state.tanks[1].telemetry.opponent_collision_impulse += pair_impulse;
         state.tanks[1].telemetry.fault_collision_impulse += tank1_toward;
+
+        for tank in &mut state.tanks {
+            if (tank.last_applied_cmd.left != 0 || tank.last_applied_cmd.right != 0)
+                && tank.velocity.x.hypot(tank.velocity.y) < tank.spec.forward_speed * 0.35
+                && tank.angular_velocity.abs() < tank.spec.turn_rate * 0.35
+            {
+                tank.telemetry.track_slip_seconds += dt;
+            }
+        }
+    } else if clamped_any_wall {
+        for tank in &mut state.tanks {
+            if (tank.last_applied_cmd.left != 0 || tank.last_applied_cmd.right != 0)
+                && tank.velocity.x.hypot(tank.velocity.y) < tank.spec.forward_speed * 0.25
+                && tank.angular_velocity.abs() < tank.spec.turn_rate * 0.25
+            {
+                tank.telemetry.track_slip_seconds += dt;
+            }
+        }
     }
 
     state.time += dt;
@@ -849,6 +889,14 @@ fn integrate_ball(ball: &mut Ball, cfg: &ArenaConfig, dt: f64) {
 }
 
 fn enforce_tank_bounds(tank: &mut Tank, cfg: &ArenaConfig) -> bool {
+    let r = tank.radius + BOUNDS_REJECT_GUARD;
+    if tank.position.x >= r
+        && tank.position.x <= cfg.field_length - r
+        && tank.position.y >= r
+        && tank.position.y <= cfg.field_width - r
+    {
+        return false;
+    }
     let scale = tank.spec.geometry_scale;
     let (sin_a, cos_a) = tank.angle.sin_cos();
     let mut min_x = f64::INFINITY;
@@ -1015,7 +1063,11 @@ fn write_tank_geometry(
     }
 }
 
-fn resolve_tank_pair(tanks: &mut [Tank]) -> (bool, f64, f64, f64) {
+fn resolve_tank_pair(
+    tanks: &mut [Tank],
+    pre_kin: [(f64, f64, f64); 2],
+    iter: usize,
+) -> (bool, f64, f64, f64) {
     let cdx = tanks[1].position.x - tanks[0].position.x;
     let cdy = tanks[1].position.y - tanks[0].position.y;
     let max_reach = tanks[0].radius + tanks[1].radius + BOUNDS_REJECT_GUARD;
@@ -1033,12 +1085,90 @@ fn resolve_tank_pair(tanks: &mut [Tank]) -> (bool, f64, f64, f64) {
 
     let inv_a = 1.0 / tanks[0].spec.mass_kg;
     let inv_b = 1.0 / tanks[1].spec.mass_kg;
-    let inv_sum = inv_a + inv_b;
+
+    let (sin_a, cos_a) = tanks[0].angle.sin_cos();
+    let (sin_b, cos_b) = tanks[1].angle.sin_cos();
+    let cmd_a = tanks[0].last_applied_cmd;
+    let long_a = ((cmd_a.left as f64) + (cmd_a.right as f64)) * 0.5;
+    let turn_a = ((cmd_a.left as f64) - (cmd_a.right as f64)) * 0.5;
+    let cmd_b = tanks[1].last_applied_cmd;
+    let long_b = ((cmd_b.left as f64) + (cmd_b.right as f64)) * 0.5;
+    let turn_b = ((cmd_b.left as f64) - (cmd_b.right as f64)) * 0.5;
 
     let mut collided = false;
     let mut max_norm_spd = 0.0_f64;
     let mut fault_a = 0.0_f64;
     let mut fault_b = 0.0_f64;
+
+    let pair_dist = cdx.hypot(cdy).max(1.0);
+    let pair_nx = cdx / pair_dist;
+    let pair_ny = cdy / pair_dist;
+    let (pvx_a, pvy_a, pom_a) = pre_kin[0];
+    let (pvx_b, pvy_b, pom_b) = pre_kin[1];
+
+    let v_com_into_a = (pvx_a * pair_nx + pvy_a * pair_ny).max(0.0);
+    let v_com_into_b = (-(pvx_b * pair_nx + pvy_b * pair_ny)).max(0.0);
+    let drv_spd_a = if long_a >= 0.0 {
+        tanks[0].spec.forward_speed
+    } else {
+        tanks[0].spec.reverse_speed
+    };
+    let drv_spd_b = if long_b >= 0.0 {
+        tanks[1].spec.forward_speed
+    } else {
+        tanks[1].spec.reverse_speed
+    };
+    let drive_into_a = (long_a * (cos_a * pair_nx + sin_a * pair_ny) * drv_spd_a).max(0.0)
+        + turn_a.abs() * tanks[0].spec.turn_rate * 36.0;
+    let drive_into_b = (-long_b * (cos_b * pair_nx + sin_b * pair_ny) * drv_spd_b).max(0.0)
+        + turn_b.abs() * tanks[1].spec.turn_rate * 36.0;
+
+    let push_a = (v_com_into_a + pom_a.abs() * 28.0).max(drive_into_a * 0.45);
+    let push_b = (v_com_into_b + pom_b.abs() * 28.0).max(drive_into_b * 0.45);
+
+    let mut comp_a = inv_a;
+    let mut comp_b = inv_b;
+    if push_a >= 1.0 && push_b < 8.0 {
+        let max_trac_a = tanks[0].spec.mass_kg * TRACK_KINETIC_TRACTION_MU;
+        let hold_b = tanks[1].spec.mass_kg * TRACK_STATIC_HOLD_MU;
+        let breakaway = ((max_trac_a - hold_b) / max_trac_a.max(1e-6)).max(0.0);
+        let imp_exc = if v_com_into_a > IMPACT_JOLT_SPEED_THRESHOLD {
+            ((v_com_into_a - IMPACT_JOLT_SPEED_THRESHOLD) / 140.0).min(1.0)
+        } else {
+            0.0
+        };
+        let imp_yield = 0.04 * (tanks[0].spec.mass_kg / tanks[1].spec.mass_kg) * imp_exc;
+        comp_a = inv_a;
+        comp_b = inv_b * breakaway.max(imp_yield);
+    } else if push_b >= 1.0 && push_a < 8.0 {
+        let max_trac_b = tanks[1].spec.mass_kg * TRACK_KINETIC_TRACTION_MU;
+        let hold_a = tanks[0].spec.mass_kg * TRACK_STATIC_HOLD_MU;
+        let breakaway = ((max_trac_b - hold_a) / max_trac_b.max(1e-6)).max(0.0);
+        let imp_exc = if v_com_into_b > IMPACT_JOLT_SPEED_THRESHOLD {
+            ((v_com_into_b - IMPACT_JOLT_SPEED_THRESHOLD) / 140.0).min(1.0)
+        } else {
+            0.0
+        };
+        let imp_yield = 0.04 * (tanks[1].spec.mass_kg / tanks[0].spec.mass_kg) * imp_exc;
+        comp_b = inv_b;
+        comp_a = inv_a * breakaway.max(imp_yield);
+    } else if push_a >= 8.0 && push_b >= 8.0 {
+        let psum = push_a + push_b;
+        comp_a = inv_a * (2.0 * push_b / psum);
+        comp_b = inv_b * (2.0 * push_a / psum);
+    }
+
+    if iter >= 6 {
+        let floor = 0.15 * inv_a.min(inv_b);
+        comp_a = comp_a.max(floor);
+        comp_b = comp_b.max(floor);
+    }
+    let comp_sum = {
+        let s = comp_a + comp_b;
+        if s > 0.0 { s } else { inv_a + inv_b }
+    };
+    let share_a = comp_a / comp_sum;
+    let share_b = comp_b / comp_sum;
 
     for pa in 0..PART_COUNT {
         let ba = bounds_a[pa];
@@ -1051,39 +1181,67 @@ fn resolve_tank_pair(tanks: &mut [Tank]) -> (bool, f64, f64, f64) {
             {
                 continue;
             }
-            if let Some((nx, ny, pen)) = sat_part_collision(
+            if let Some((nx, ny, pen, cx, cy)) = sat_part_collision(
                 &verts_a[PART_START[pa]..PART_START[pa] + PART_SIZE[pa]],
                 &verts_b[PART_START[pb]..PART_START[pb] + PART_SIZE[pb]],
             ) {
                 collided = true;
-                let toward_a = (tanks[0].velocity.x * nx + tanks[0].velocity.y * ny).max(0.0);
-                let toward_b = (-tanks[1].velocity.x * nx - tanks[1].velocity.y * ny).max(0.0);
-                fault_a = fault_a.max(toward_a);
-                fault_b = fault_b.max(toward_b);
+                let r_ax = cx - tanks[0].position.x;
+                let r_ay = cy - tanks[0].position.y;
+                let r_bx = cx - tanks[1].position.x;
+                let r_by = cy - tanks[1].position.y;
+                let r_cross_na = r_ax * ny - r_ay * nx;
+                let r_cross_nb = r_bx * ny - r_by * nx;
+
+                fault_a = fault_a.max(push_a);
+                fault_b = fault_b.max(push_b);
 
                 let rvx = tanks[1].velocity.x - tanks[0].velocity.x;
                 let rvy = tanks[1].velocity.y - tanks[0].velocity.y;
                 let closing = (-(rvx * nx + rvy * ny)).max(0.0);
                 max_norm_spd = max_norm_spd.max(closing);
 
-                let corr = (pen - POSITION_SLOP).max(0.0) / inv_sum;
-                tanks[0].position.x -= nx * corr * inv_a;
-                tanks[0].position.y -= ny * corr * inv_a;
-                tanks[1].position.x += nx * corr * inv_b;
-                tanks[1].position.y += ny * corr * inv_b;
+                let corr = (pen - POSITION_SLOP).max(0.0) / comp_sum;
+                if corr > 0.0 {
+                    tanks[0].position.x -= nx * corr * comp_a;
+                    tanks[0].position.y -= ny * corr * comp_a;
+                    tanks[1].position.x += nx * corr * comp_b;
+                    tanks[1].position.y += ny * corr * comp_b;
+                    write_tank_geometry(&tanks[0], &mut verts_a, &mut bounds_a);
+                    write_tank_geometry(&tanks[1], &mut verts_b, &mut bounds_b);
+                }
 
                 let mut va = tanks[0].velocity;
                 let mut vb = tanks[1].velocity;
-                apply_impulse(&mut va, &mut vb, nx, ny, inv_a, inv_b, TANK_TANK_RESTITUTION);
+                apply_frictional_tank_impulse(
+                    &mut va,
+                    &mut vb,
+                    nx,
+                    ny,
+                    comp_a,
+                    comp_b,
+                    TANK_TANK_RESTITUTION,
+                    TANK_CONTACT_FRICTION,
+                );
                 tanks[0].velocity = va;
                 tanks[1].velocity = vb;
+
+                if tanks[0].angular_velocity * r_cross_na > 0.0 && share_a > 0.0 {
+                    tanks[0].angular_velocity *= 1.0 - share_a;
+                }
+                if tanks[1].angular_velocity * r_cross_nb < 0.0 && share_b > 0.0 {
+                    tanks[1].angular_velocity *= 1.0 - share_b;
+                }
             }
         }
     }
     (collided, max_norm_spd, fault_a, fault_b)
 }
 
-fn sat_part_collision(poly_a: &[(f64, f64)], poly_b: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+fn sat_part_collision(
+    poly_a: &[(f64, f64)],
+    poly_b: &[(f64, f64)],
+) -> Option<(f64, f64, f64, f64, f64)> {
     let mut best_ax = 0.0;
     let mut best_ay = 0.0;
     let mut best_overlap = f64::INFINITY;
@@ -1151,7 +1309,7 @@ fn sat_part_collision(poly_a: &[(f64, f64)], poly_b: &[(f64, f64)]) -> Option<(f
     }
 
     if found {
-        Some((best_ax, best_ay, best_overlap))
+        Some((best_ax, best_ay, best_overlap, 0.5 * (cax + cbx), 0.5 * (cay + cby)))
     } else {
         None
     }
@@ -1338,6 +1496,43 @@ fn circle_part_collision(poly: &[(f64, f64)], cx: f64, cy: f64, r: f64) -> Optio
     ))
 }
 
+fn apply_frictional_tank_impulse(
+    va: &mut Vec2,
+    vb: &mut Vec2,
+    nx: f64,
+    ny: f64,
+    comp_a: f64,
+    comp_b: f64,
+    restitution: f64,
+    friction_mu: f64,
+) {
+    let comp_sum = comp_a + comp_b;
+    if comp_sum <= 0.0 {
+        return;
+    }
+    let rvx = vb.x - va.x;
+    let rvy = vb.y - va.y;
+    let spd_norm = rvx * nx + rvy * ny;
+    if spd_norm > 0.0 {
+        return;
+    }
+    let jn = -(1.0 + restitution) * spd_norm / comp_sum;
+    va.x -= jn * nx * comp_a;
+    va.y -= jn * ny * comp_a;
+    vb.x += jn * nx * comp_b;
+    vb.y += jn * ny * comp_b;
+
+    let tx = -ny;
+    let ty = nx;
+    let spd_tan = rvx * tx + rvy * ty;
+    let max_jt = friction_mu * jn;
+    let jt = clamp(-spd_tan / comp_sum, -max_jt, max_jt);
+    va.x -= jt * tx * comp_a;
+    va.y -= jt * ty * comp_a;
+    vb.x += jt * tx * comp_b;
+    vb.y += jt * ty * comp_b;
+}
+
 fn apply_impulse(
     va: &mut Vec2,
     vb: &mut Vec2,
@@ -1367,13 +1562,16 @@ struct GoalLaneTopology {
     best_ray_clearance: f64,
     best_aim_y: f64,
     direct_lane_blocked: bool,
+    block_threshold: f64,
+    top_corner_clearance: f64,
+    bottom_corner_clearance: f64,
     left_flank_room: f64,
     right_flank_room: f64,
     preferred_flank_world_y: f64,
     opp_in_goal_corridor: bool,
 }
 
-const GOAL_RAY_OFFSETS: [f64; 7] = [-0.94, -0.63, -0.31, 0.0, 0.31, 0.63, 0.94];
+const GOAL_RAY_OFFSETS: [f64; 9] = [-0.94, -0.71, -0.47, -0.24, 0.0, 0.24, 0.47, 0.71, 0.94];
 
 fn segment_point_clearance(a: Vec2, b: Vec2, p: Vec2) -> f64 {
     let abx = b.x - a.x;
@@ -1419,6 +1617,9 @@ fn analyze_goal_lane_topology(state: &GameState, team: Team) -> GoalLaneTopology
             best_ray_clearance: 999.0,
             best_aim_y: target_goal.center_y,
             direct_lane_blocked: false,
+            block_threshold: 64.0,
+            top_corner_clearance: 999.0,
+            bottom_corner_clearance: 999.0,
             left_flank_room: half_w,
             right_flank_room: half_w,
             preferred_flank_world_y: if ball.position.y <= half_w { 1.0 } else { -1.0 },
@@ -1427,10 +1628,43 @@ fn analyze_goal_lane_topology(state: &GameState, team: Team) -> GoalLaneTopology
     };
 
     let (os, oc) = opp.angle.sin_cos();
+    let fork_off = 52.0 * opp.spec.geometry_scale;
     let opp_fork = Vec2 {
-        x: opp.position.x + oc * (52.0 * opp.spec.geometry_scale),
-        y: opp.position.y + os * (52.0 * opp.spec.geometry_scale),
+        x: opp.position.x + oc * fork_off,
+        y: opp.position.y + os * fork_off,
     };
+    let opp_spd = opp.velocity.x.hypot(opp.velocity.y);
+    let ball_goal_d = (tg_x - ball.position.x).hypot(target_goal.center_y - ball.position.y);
+    let pred_lead = if opp_spd >= 12.0 {
+        clamp((ball_goal_d / 250.0) * 0.75, 0.0, 0.36)
+    } else {
+        0.0
+    };
+    let opp_pred = if pred_lead > 0.0 {
+        Vec2 {
+            x: clamp(
+                opp.position.x + opp.velocity.x * pred_lead,
+                36.0,
+                cfg.field_length - 36.0,
+            ),
+            y: clamp(
+                opp.position.y + opp.velocity.y * pred_lead,
+                36.0,
+                cfg.field_width - 36.0,
+            ),
+        }
+    } else {
+        opp.position
+    };
+    let opp_pred_fork = if pred_lead > 0.0 {
+        Vec2 {
+            x: opp_pred.x + oc * fork_off,
+            y: opp_pred.y + os * fork_off,
+        }
+    } else {
+        opp_fork
+    };
+
     let opp_goalie_zone = (opp.chassis_length * 0.95 + 6.0).max(76.0);
     let opp_dist_gx = (tg_x - opp.position.x) * attack_sign;
     let opp_on_goal_line = opp_dist_gx < opp_goalie_zone;
@@ -1448,14 +1682,35 @@ fn analyze_goal_lane_topology(state: &GameState, team: Team) -> GoalLaneTopology
     let mut best_clearance = -1.0;
     let mut best_score = f64::NEG_INFINITY;
     let mut best_aim_y = target_goal.center_y;
+    let mut top_corner_clearance = 0.0;
+    let mut bottom_corner_clearance = 0.0;
 
-    for &frac in &GOAL_RAY_OFFSETS {
+    for (idx, &frac) in GOAL_RAY_OFFSETS.iter().enumerate() {
         let aim_y = target_goal.center_y + frac * attack_sign * safe_half;
         let ray_end = Vec2 { x: tg_x, y: aim_y };
-        let c_body = segment_point_clearance(ball.position, ray_end, opp.position);
-        let c_fork = segment_point_clearance(ball.position, ray_end, opp_fork);
-        let clearance = c_body.min(c_fork);
-        let capped = clearance.min(125.0);
+        let c_now = segment_point_clearance(ball.position, ray_end, opp.position)
+            .min(segment_point_clearance(ball.position, ray_end, opp_fork));
+        let clearance = if pred_lead > 0.0 {
+            let c_pred = segment_point_clearance(ball.position, ray_end, opp_pred)
+                .min(segment_point_clearance(ball.position, ray_end, opp_pred_fork));
+            c_now.min(0.3 * c_now + 0.7 * c_pred)
+        } else {
+            c_now
+        };
+        if idx == 0 {
+            if attack_sign > 0.0 {
+                top_corner_clearance = clearance;
+            } else {
+                bottom_corner_clearance = clearance;
+            }
+        } else if idx + 1 == GOAL_RAY_OFFSETS.len() {
+            if attack_sign > 0.0 {
+                bottom_corner_clearance = clearance;
+            } else {
+                top_corner_clearance = clearance;
+            }
+        }
+        let capped = clearance.min(130.0);
         let center_bonus = (1.0 - frac.abs()) * 12.0;
         let score = capped + if clearance >= block_threshold { center_bonus } else { 0.0 };
         if score > best_score {
@@ -1472,8 +1727,10 @@ fn analyze_goal_lane_topology(state: &GameState, team: Team) -> GoalLaneTopology
             < (target_goal.width * 0.68).max(opp.chassis_width * 1.75);
 
     let wall_margin = (opp.chassis_width * 0.55 + 12.0).max(44.0);
-    let top_room = (opp.position.y.min(opp_fork.y) - wall_margin).max(0.0);
-    let bot_room = (cfg.field_width - wall_margin - opp.position.y.max(opp_fork.y)).max(0.0);
+    let eff_min_y = opp.position.y.min(opp_fork.y).min(opp_pred.y);
+    let eff_max_y = opp.position.y.max(opp_fork.y).max(opp_pred.y);
+    let top_room = (eff_min_y - wall_margin).max(0.0);
+    let bot_room = (cfg.field_width - wall_margin - eff_max_y).max(0.0);
 
     let (left_flank_room, right_flank_room) = if attack_sign > 0.0 {
         (top_room, bot_room)
@@ -1493,6 +1750,9 @@ fn analyze_goal_lane_topology(state: &GameState, team: Team) -> GoalLaneTopology
         best_ray_clearance: best_clearance,
         best_aim_y,
         direct_lane_blocked: opp_between_x && best_clearance < block_threshold,
+        block_threshold,
+        top_corner_clearance,
+        bottom_corner_clearance,
         left_flank_room,
         right_flank_room,
         preferred_flank_world_y,
@@ -1892,8 +2152,13 @@ fn apply_tactical_priors(
         .unwrap_or(9999.0);
 
     let incoming_vx = -ball.velocity.x * attack_sign;
+    let ball_spd = ball.velocity.x.hypot(ball.velocity.y);
     let dist_own_x = (ball.position.x - og_x) * attack_sign;
+    let tank_dist_own_x = (tank.position.x - og_x) * attack_sign;
+    let on_goal_side = tank_dist_own_x <= dist_own_x + 12.0;
     let breakaway_own_x = (cfg.field_length * 0.22).min(180.0);
+    let winning_slow_loose =
+        on_goal_side && d_me + 18.0 < d_opp && incoming_vx < 55.0 && ball_spd < 75.0;
     let contested_midfield_race =
         d_me <= d_opp + 38.0 && incoming_vx < 65.0 && dist_own_x > cfg.field_length * 0.34;
     if incoming_vx > 90.0
@@ -1901,7 +2166,8 @@ fn apply_tactical_priors(
         && (ball.position.y - own_goal.center_y).abs() < own_goal.width * 1.15
     {
         logits[TACTIC_GOALSIDE_INTERCEPT] += 2.6;
-    } else if (d_me + 70.0 < d_opp && incoming_vx < 65.0 && dist_own_x > breakaway_own_x)
+    } else if winning_slow_loose
+        || (d_me + 70.0 < d_opp && incoming_vx < 65.0 && dist_own_x > breakaway_own_x)
         || contested_midfield_race
     {
         logits[TACTIC_GOALSIDE_INTERCEPT] = hard_mask;
@@ -2086,30 +2352,98 @@ fn compute_feasible_se2_pose_for_ball_target(
     }
 
     let dist_tg_x = (tg_x - bx) * attack_sign;
-    if dist_tg_x < 74.0 && (by - target_goal.center_y).abs() > target_goal.width * 0.45 {
+    if dist_tg_x < state.ball.radius + 32.0
+        && (by - target_goal.center_y).abs() > target_goal.width * 0.45
+    {
         let inward_gy: f64 = if by > target_goal.center_y { -1.0 } else { 1.0 };
         let behind_y = by - inward_gy * (51.6 * scale + state.ball.radius + 10.0);
         if behind_y >= safe_wy && behind_y <= w - safe_wy {
+            let pull_depth_x = (tg_x - ball_target.x) * attack_sign;
+            let sweep_ang = if pull_depth_x > 120.0 {
+                (ball_target.y - by).atan2(ball_target.x - bx)
+            } else if inward_gy > 0.0 {
+                std::f64::consts::FRAC_PI_2
+            } else {
+                -std::f64::consts::FRAC_PI_2
+            };
             return Se2Pose {
                 x: clamp(tg_x - attack_sign * hug_wall, hug_wall, l - hug_wall),
                 y: behind_y,
-                angle: if inward_gy > 0.0 {
-                    std::f64::consts::FRAC_PI_2
-                } else {
-                    -std::f64::consts::FRAC_PI_2
-                },
+                angle: sweep_ang,
                 is_corner_or_pry: true,
             };
         }
+        let hug = (tank.chassis_width * 0.54).max(45.0).min(l.min(w) * 0.28);
+        let clamp_cx = (84.0 * scale).min(l * 0.28);
+        return Se2Pose {
+            x: clamp(bx - attack_sign * (76.0 * scale), clamp_cx, l - clamp_cx),
+            y: clamp(by + inward_gy * (26.0 * scale), hug, w - hug),
+            angle: if attack_sign > 0.0 { 0.0 } else { std::f64::consts::PI },
+            is_corner_or_pry: true,
+        };
     }
 
     let sdx = ball_target.x - bx;
     let sdy = ball_target.y - by;
     let slen = sdx.hypot(sdy).max(1.0);
     let setup = 51.6 * scale + state.ball.radius + 14.0;
+    let setup_x = clamp(bx - (sdx / slen) * setup, safe_wx, l - safe_wx);
+    let setup_y = clamp(by - (sdy / slen) * setup, safe_wy, w - safe_wy);
+
+    let ahead_ball = (tank.position.x - bx) * attack_sign;
+    if ahead_ball > -12.0 {
+        let seg_x = setup_x - tank.position.x;
+        let seg_y = setup_y - tank.position.y;
+        let seg_len = seg_x.hypot(seg_y);
+        if seg_len > 36.0 {
+            let ux = seg_x / seg_len;
+            let uy = seg_y / seg_len;
+            let rbx = bx - tank.position.x;
+            let rby = by - tank.position.y;
+            let proj = rbx * ux + rby * uy;
+            let perp = -rbx * uy + rby * ux;
+            let avoid_r = tank.chassis_width * 0.54 + state.ball.radius + 16.0;
+            if proj > -8.0 && proj < seg_len + 8.0 && perp.abs() < avoid_r {
+                if (tank.position.y - by) * (setup_y - by) < -180.0 {
+                    let back_x = clamp(bx - attack_sign * (avoid_r + 10.0), safe_wx, l - safe_wx);
+                    let back_y = clamp(0.5 * (by + setup_y), safe_wy, w - safe_wy);
+                    return Se2Pose {
+                        x: back_x,
+                        y: back_y,
+                        angle: (setup_y - back_y).atan2(setup_x - back_x),
+                        is_corner_or_pry: false,
+                    };
+                }
+                let top_room = by - safe_wy;
+                let bot_room = w - safe_wy - by;
+                let mut detour_sign = if (setup_y - by).abs() > 22.0 {
+                    if setup_y >= by { 1.0 } else { -1.0 }
+                } else if tank.position.y <= by {
+                    -1.0
+                } else {
+                    1.0
+                };
+                if detour_sign < 0.0 && top_room < avoid_r - 8.0 && bot_room > top_room + 18.0 {
+                    detour_sign = 1.0;
+                } else if detour_sign > 0.0 && bot_room < avoid_r - 8.0 && top_room > bot_room + 18.0
+                {
+                    detour_sign = -1.0;
+                }
+                let wp_x = clamp(bx - attack_sign * 26.0, safe_wx, l - safe_wx);
+                let wp_y = clamp(by + detour_sign * (avoid_r + 8.0), safe_wy, w - safe_wy);
+                return Se2Pose {
+                    x: wp_x,
+                    y: wp_y,
+                    angle: (setup_y - wp_y).atan2(setup_x - wp_x),
+                    is_corner_or_pry: false,
+                };
+            }
+        }
+    }
+
     Se2Pose {
-        x: clamp(bx - (sdx / slen) * setup, safe_wx, l - safe_wx),
-        y: clamp(by - (sdy / slen) * setup, safe_wy, w - safe_wy),
+        x: setup_x,
+        y: setup_y,
         angle: sdy.atan2(sdx),
         is_corner_or_pry: false,
     }
@@ -2380,8 +2714,10 @@ fn build_tactical_subgoal(
     let mut goal_mouth_half_width = 0.0;
     if use_flank && opp.is_some() {
         let o = opp.unwrap();
+        let opp_shifted_box = opp_dist_gx < (l * 0.20).min(175.0)
+            && (opp_mid_y - target_goal.center_y).abs() > target_goal.width * 0.22;
         let min_wing_room = (safe_wy + o.chassis_width * 0.5 + 24.0).min(135.0);
-        if (by - opp_mid_y).abs() > 18.0 {
+        if !opp_shifted_box && (by - opp_mid_y).abs() > 18.0 {
             let b_side = if by < opp_mid_y { -1.0 } else { 1.0 };
             let has_room = if b_side < 0.0 {
                 opp_mid_y > min_wing_room
@@ -2399,50 +2735,103 @@ fn build_tactical_subgoal(
     let ball_target = if needs_flank_gate && opp.is_some() {
         let o = opp.unwrap();
         avoid_opp_fork_trap = true;
-        let anchor_y = if flank_wy < 0.0 {
-            o.position.y.min(opp_fork_y)
+        if opp_on_goal_line {
+            let sweet_dx = clamp(
+                (opp_dist_gx + 92.0).max(target_goal.width * 0.8),
+                138.0,
+                (l * 0.30).min(225.0),
+            );
+            let sweet_oy = (target_goal.width * 0.56).min(w * 0.5 - safe_wy - 6.0);
+            let mut sweet_y = target_goal.center_y + flank_wy * sweet_oy;
+            if sweet_y < safe_wy + 4.0 || sweet_y > w - safe_wy - 4.0 {
+                flank_wy = -flank_wy;
+                sweet_y = clamp(
+                    target_goal.center_y + flank_wy * sweet_oy,
+                    safe_wy + 4.0,
+                    w - safe_wy - 4.0,
+                );
+            }
+            let sweet_x = clamp(tg_x - attack_sign * sweet_dx, safe_wx, l - safe_wx);
+            Vec2 {
+                x: sweet_x,
+                y: sweet_y,
+            }
         } else {
-            o.position.y.max(opp_fork_y)
-        };
-        let lat_span = o.chassis_width * 0.85 + ball.radius + 72.0;
-        let min_fy = safe_wy + 4.0;
-        let mut cand_y = anchor_y + flank_wy * lat_span;
-        if cand_y < min_fy || cand_y > w - min_fy {
-            let alt_sign = -flank_wy;
-            let alt_anchor = if alt_sign < 0.0 {
+            let anchor_y = if flank_wy < 0.0 {
                 o.position.y.min(opp_fork_y)
             } else {
                 o.position.y.max(opp_fork_y)
             };
-            let alt_y = alt_anchor + alt_sign * lat_span;
-            if alt_y >= min_fy && alt_y <= w - min_fy {
-                cand_y = alt_y;
+            let lat_span = o.chassis_width * 0.85 + ball.radius + 72.0;
+            let min_fy = safe_wy + 4.0;
+            let mut cand_y = anchor_y + flank_wy * lat_span;
+            if cand_y < min_fy || cand_y > w - min_fy {
+                let alt_sign = -flank_wy;
+                let alt_anchor = if alt_sign < 0.0 {
+                    o.position.y.min(opp_fork_y)
+                } else {
+                    o.position.y.max(opp_fork_y)
+                };
+                let alt_y = alt_anchor + alt_sign * lat_span;
+                if alt_y >= min_fy && alt_y <= w - min_fy {
+                    cand_y = alt_y;
+                }
             }
-        }
-        let flank_y = clamp(cand_y, min_fy, w - min_fy);
-        let opp_front_x = o.position.x - attack_sign * (o.fork_reach * 0.55 + 24.0);
-        let min_fwd_x = bx + attack_sign * 105.0;
-        let raw_fx = if attack_sign > 0.0 {
-            opp_front_x.max(min_fwd_x)
-        } else {
-            opp_front_x.min(min_fwd_x)
-        };
-        let flank_mx = (safe_wx + 10.0).min(72.0);
-        let flank_x = clamp(raw_fx, flank_mx, l - flank_mx);
-        Vec2 {
-            x: flank_x,
-            y: flank_y,
+            let flank_y = clamp(cand_y, min_fy, w - min_fy);
+            let opp_front_x = o.position.x - attack_sign * (o.fork_reach * 0.55 + 24.0);
+            let min_fwd_x = bx + attack_sign * 105.0;
+            let raw_fx = if attack_sign > 0.0 {
+                opp_front_x.max(min_fwd_x)
+            } else {
+                opp_front_x.min(min_fwd_x)
+            };
+            let flank_mx = (safe_wx + 10.0).min(72.0);
+            let flank_x = clamp(raw_fx, flank_mx, l - flank_mx);
+            Vec2 {
+                x: flank_x,
+                y: flank_y,
+            }
         }
     } else {
         let dist_gx = (tg_x - bx) * attack_sign;
+        let min_behind_y = safe_wy + 51.6 * scale + ball.radius + 10.0;
         if dist_gx < 85.0 && (by - target_goal.center_y).abs() > target_goal.width * 0.45 {
-            Vec2 {
-                x: tg_x - attack_sign * 65.0,
-                y: target_goal.center_y,
+            if by < min_behind_y || by > w - min_behind_y {
+                let stage_y = if by < w * 0.5 {
+                    (min_behind_y + 14.0).min(w * 0.5)
+                } else {
+                    (w - min_behind_y - 14.0).max(w * 0.5)
+                };
+                Vec2 {
+                    x: clamp(tg_x - attack_sign * 42.0, 32.0, l - 32.0),
+                    y: stage_y,
+                }
+            } else {
+                let near_guarded = opp
+                    .map(|o| opp_dist_gx < 145.0 && (o.position.y - by).abs() < 215.0)
+                    .unwrap_or(false);
+                let pull_x = if near_guarded {
+                    (opp_dist_gx + 88.0).max(168.0).min(220.0)
+                } else {
+                    65.0
+                };
+                avoid_opp_fork_trap = near_guarded;
+                Vec2 {
+                    x: clamp(tg_x - attack_sign * pull_x, safe_wx, l - safe_wx),
+                    y: target_goal.center_y,
+                }
             }
         } else {
             let safe_half = (target_goal.width * 0.5 - ball.radius - 12.0).max(20.0);
-            let aim_y = if use_flank && opp.is_some() && topology.opp_in_goal_corridor {
+            let near_clear = if flank_wy < 0.0 {
+                topology.top_corner_clearance
+            } else {
+                topology.bottom_corner_clearance
+            };
+            let near_open = !opp_on_goal_line
+                && near_clear >= topology.block_threshold
+                && topology.best_ray_clearance <= near_clear + 26.0;
+            let aim_y = if use_flank && opp.is_some() && topology.opp_in_goal_corridor && near_open {
                 clamp(
                     target_goal.center_y + flank_wy * (safe_half * 0.8).min(68.0),
                     target_goal.center_y - safe_half,
@@ -2510,7 +2899,7 @@ fn is_shot_guaranteed_to_coast_in(
     (proj_y - target_goal.center_y).abs() <= safe_half
 }
 
-const MPC_PLANS: [[usize; MPC_HORIZON]; 18] = [
+const MPC_PLANS: [[usize; MPC_HORIZON]; 24] = [
     [ACT_FORWARD; 9],
     [ACT_REVERSE; 9],
     [ACT_LEFT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD],
@@ -2521,12 +2910,18 @@ const MPC_PLANS: [[usize; MPC_HORIZON]; 18] = [
     [ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD],
     [ACT_LEFT, ACT_LEFT, ACT_LEFT, ACT_LEFT, ACT_LEFT, ACT_LEFT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD],
     [ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD],
+    [ACT_FORWARD, ACT_LEFT, ACT_FORWARD, ACT_FORWARD, ACT_LEFT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD],
+    [ACT_FORWARD, ACT_RIGHT, ACT_FORWARD, ACT_FORWARD, ACT_RIGHT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD],
     [ACT_REVERSE, ACT_REVERSE, ACT_REVERSE, ACT_LEFT, ACT_LEFT, ACT_LEFT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD],
     [ACT_REVERSE, ACT_REVERSE, ACT_REVERSE, ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD],
     [ACT_REVERSE, ACT_REVERSE, ACT_REVERSE, ACT_REVERSE, ACT_LEFT, ACT_LEFT, ACT_LEFT, ACT_LEFT, ACT_FORWARD],
     [ACT_REVERSE, ACT_REVERSE, ACT_REVERSE, ACT_REVERSE, ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_FORWARD],
     [ACT_FORWARD, ACT_FORWARD, ACT_LEFT, ACT_LEFT, ACT_LEFT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD],
     [ACT_FORWARD, ACT_FORWARD, ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD],
+    [ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_LEFT, ACT_LEFT, ACT_LEFT, ACT_FORWARD, ACT_FORWARD],
+    [ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_FORWARD, ACT_FORWARD],
+    [ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_LEFT, ACT_LEFT, ACT_FORWARD, ACT_FORWARD],
+    [ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_RIGHT, ACT_RIGHT, ACT_FORWARD, ACT_FORWARD],
     [ACT_LEFT, ACT_LEFT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_RIGHT, ACT_RIGHT, ACT_RIGHT, ACT_FORWARD],
     [ACT_RIGHT, ACT_RIGHT, ACT_FORWARD, ACT_FORWARD, ACT_FORWARD, ACT_LEFT, ACT_LEFT, ACT_LEFT, ACT_FORWARD],
 ];
@@ -2664,6 +3059,13 @@ fn evaluate_mpc_rollout(
     let init_opp_cmd = opp_idx
         .map(|oi| sim.tanks[oi].last_applied_cmd)
         .unwrap_or(CMD_STOP);
+    let opp_parked = opp_idx.map_or(true, |oi| {
+        let o = &sim.tanks[oi];
+        init_opp_cmd.left == 0
+            && init_opp_cmd.right == 0
+            && o.velocity.x.hypot(o.velocity.y) < 15.0
+            && o.angular_velocity.abs() < 0.25
+    });
 
     let init_wc = sim
         .ball
@@ -2700,7 +3102,15 @@ fn evaluate_mpc_rollout(
 
     for (step, &act) in plan.iter().enumerate() {
         let my_cmd = action_to_cmd(act);
-        let opp_cmd = if step < 3 { init_opp_cmd } else { CMD_STOP };
+        let opp_cmd = if opp_parked {
+            CMD_STOP
+        } else if step == 0 {
+            init_opp_cmd
+        } else if let Some(oi) = opp_idx {
+            predict_reactive_opp_cmd(&sim, oi)
+        } else {
+            CMD_STOP
+        };
         let (rc, bc) = match team {
             Team::Red => (my_cmd, opp_cmd),
             Team::Blue => (opp_cmd, my_cmd),
@@ -2721,6 +3131,7 @@ fn evaluate_mpc_rollout(
 
         let prev_col = sim.tanks[my_idx].telemetry.opponent_collisions;
         let prev_st = sim.tanks[my_idx].telemetry.wall_stall_seconds;
+        let prev_sl = sim.tanks[my_idx].telemetry.track_slip_seconds;
         let d_me_ball = (sim.ball.position.x - sim.tanks[my_idx].position.x)
             .hypot(sim.ball.position.y - sim.tanks[my_idx].position.y);
         let contesting = d_me_ball < sim.tanks[my_idx].radius + sim.ball.radius + 68.0;
@@ -2741,8 +3152,8 @@ fn evaluate_mpc_rollout(
             }
         }
 
-        for _ in 0..2 {
-            step_game_iters(&mut sim, rc, bc, 0.05, 2);
+        for _ in 0..3 {
+            step_game_iters(&mut sim, rc, bc, 1.0 / 30.0, 2);
             if let Some(g) = sim.last_goal {
                 let speed_bonus = ((MPC_HORIZON - step) as f64 / (MPC_HORIZON as f64)) * 4.5;
                 return (if g == team {
@@ -2765,6 +3176,10 @@ fn evaluate_mpc_rollout(
         let st_dt = sim.tanks[my_idx].telemetry.wall_stall_seconds - prev_st;
         if st_dt > 0.01 {
             pen += st_dt * 1.15;
+        }
+        let sl_dt = sim.tanks[my_idx].telemetry.track_slip_seconds - prev_sl;
+        if sl_dt > 0.01 && !contesting {
+            pen += sl_dt * 1.35;
         }
 
         if subgoal.avoid_opp_fork_trap {
@@ -2790,7 +3205,7 @@ fn evaluate_mpc_rollout(
     if subgoal.is_defensive_shadow || subgoal.is_clinch_disengage_stage {
         let d_pose = (end_me.position.x - subgoal.tank_pose.x).hypot(end_me.position.y - subgoal.tank_pose.y);
         let align = normalize_angle(subgoal.tank_pose.angle - end_me.angle).cos();
-        return -2.6 * (d_pose / arena_diag) + 0.55 * align * (-d_pose / 200.0).exp() - pen;
+        return -2.65 * (d_pose / arena_diag) + 0.56 * align * (-d_pose / 190.0).exp() - pen;
     }
 
     let end_sub_dist = ball_distance_to_subgoal(end_ball.position, subgoal);
@@ -2873,10 +3288,7 @@ fn evaluate_mpc_rollout(
         subgoal.tank_pose
     };
 
-    let d_pose = (end_me.position.x - cur_ref.x).hypot(end_me.position.y - cur_ref.y);
-    let pose_align = normalize_angle(cur_ref.angle - end_me.angle).cos();
-    score -= 1.45 * (d_pose / arena_diag);
-    score += 0.48 * pose_align * (-d_pose / 220.0).exp();
+    score += evaluate_unimodal_se2_pose_potential(end_me, cur_ref, arena_diag, 1.85, 0.46);
 
     let ahead = (end_me.position.x - end_ball.position.x) * attack_sign;
     if ahead > end_ball.radius * 0.5 && !cur_ref.is_corner_or_pry {
@@ -2884,6 +3296,130 @@ fn evaluate_mpc_rollout(
     }
 
     score - pen
+}
+
+fn evaluate_unimodal_se2_pose_potential(
+    tank: &Tank,
+    target: Se2Pose,
+    arena_diag: f64,
+    dist_weight: f64,
+    heading_weight: f64,
+) -> f64 {
+    let dx = target.x - tank.position.x;
+    let dy = target.y - tank.position.y;
+    let d_pose = dx.hypot(dy);
+    let cap = (-(d_pose * d_pose) / (68.0 * 68.0)).exp();
+    let (rs, rc) = target.angle.sin_cos();
+    let (gx, gy) = if d_pose > 14.0 {
+        (
+            (1.0 - cap) * (dx / d_pose) + cap * rc,
+            (1.0 - cap) * (dy / d_pose) + cap * rs,
+        )
+    } else {
+        (rc, rs)
+    };
+    let guide_align = normalize_angle(gy.atan2(gx) - tank.angle).cos();
+    -dist_weight * (d_pose / arena_diag) + heading_weight * guide_align
+}
+
+fn predict_reactive_opp_cmd(sim: &GameState, opp_idx: usize) -> TrackCommand {
+    let opp = &sim.tanks[opp_idx];
+    let opp_sign = opp.team.attack_sign();
+    let (opp_own_goal, og_x) = own_goal_for_team(&sim.config, opp.team);
+    let incoming = -sim.ball.velocity.x * opp_sign;
+    let dist_own_x = (sim.ball.position.x - og_x) * opp_sign;
+
+    let (tx, ty) = if incoming > 80.0 && dist_own_x < sim.config.field_length * 0.45 {
+        let half_m = opp_own_goal.width * 0.42;
+        (
+            og_x + opp_sign * 68.0,
+            clamp(
+                sim.ball.position.y,
+                opp_own_goal.center_y - half_m,
+                opp_own_goal.center_y + half_m,
+            ),
+        )
+    } else {
+        let behind_x = sim.ball.position.x - opp_sign * 56.0;
+        let opp_behind = (sim.ball.position.x - opp.position.x) * opp_sign > 22.0;
+        (
+            if opp_behind {
+                sim.ball.position.x
+            } else {
+                clamp(behind_x, 54.0, sim.config.field_length - 54.0)
+            },
+            sim.ball.position.y,
+        )
+    };
+
+    let dx = tx - opp.position.x;
+    let dy = ty - opp.position.y;
+    if dx.hypot(dy) < 14.0 {
+        return CMD_STOP;
+    }
+    let err = normalize_angle(dy.atan2(dx) - opp.angle);
+    if err.abs() <= 0.24 {
+        CMD_FORWARD
+    } else if err > 0.0 {
+        CMD_RIGHT
+    } else {
+        CMD_LEFT
+    }
+}
+
+/// Active human-like shadow goalkeeper that slides laterally along the goal line and rushes box balls.
+fn active_shadow_goalie_opponent(state: &GameState, team: Team, tank_idx: usize) -> usize {
+    let cfg = &state.config;
+    let tank = &state.tanks[tank_idx];
+    let ball = &state.ball;
+    let attack_sign = team.attack_sign();
+    let (own_goal, og_x) = own_goal_for_team(cfg, team);
+    let dist_own_x = (ball.position.x - og_x) * attack_sign;
+
+    let (tx, ty) = if dist_own_x < (cfg.field_length * 0.21).min(185.0)
+        && (ball.position.y - own_goal.center_y).abs() < own_goal.width * 0.85
+    {
+        (ball.position.x, ball.position.y)
+    } else {
+        let max_half = own_goal.width * 0.38;
+        (
+            og_x + attack_sign * 72.0,
+            clamp(
+                ball.position.y,
+                own_goal.center_y - max_half,
+                own_goal.center_y + max_half,
+            ),
+        )
+    };
+
+    let dx = tx - tank.position.x;
+    let dy = ty - tank.position.y;
+    let dist = dx.hypot(dy);
+    if dist < 12.0 {
+        let face = normalize_angle(
+            (ball.position.y - tank.position.y).atan2(ball.position.x - tank.position.x)
+                - tank.angle,
+        );
+        return if face.abs() < 0.18 {
+            ACT_STOP
+        } else if face > 0.0 {
+            ACT_RIGHT
+        } else {
+            ACT_LEFT
+        };
+    }
+    let ang = dy.atan2(dx);
+    let fwd_err = normalize_angle(ang - tank.angle);
+    let rev_err = normalize_angle(ang + std::f64::consts::PI - tank.angle);
+    if dist < 110.0 && rev_err.abs() < 0.28 {
+        ACT_REVERSE
+    } else if fwd_err.abs() < 0.24 {
+        ACT_FORWARD
+    } else if fwd_err > 0.0 {
+        ACT_RIGHT
+    } else {
+        ACT_LEFT
+    }
 }
 
 /// Fast aggressive SE(2) ball-chaser opponent for sparring and baseline benchmarking.
@@ -3230,6 +3766,7 @@ impl Adam {
 enum OpponentKind {
     SoloAbsent,
     StationaryOrClinchBlocker,
+    ActiveShadowGoalie,
     FastSe2,
     SelfLatest,
     LeagueIndex(usize),
@@ -3596,11 +4133,13 @@ fn collect_worker_episodes(
 
     for _ in 0..episodes_to_run {
         let r_mode = rng.f64();
-        let mode = if r_mode < 0.18 {
+        let mode = if r_mode < 0.16 {
             OpponentKind::SoloAbsent
-        } else if r_mode < 0.44 {
+        } else if r_mode < 0.38 {
             OpponentKind::StationaryOrClinchBlocker
-        } else if r_mode < 0.68 {
+        } else if r_mode < 0.54 {
+            OpponentKind::ActiveShadowGoalie
+        } else if r_mode < 0.72 {
             OpponentKind::FastSe2
         } else if league.is_empty() || rng.f64() < 0.65 {
             OpponentKind::SelfLatest
@@ -3609,7 +4148,10 @@ fn collect_worker_episodes(
         };
 
         let is_solo = matches!(mode, OpponentKind::SoloAbsent);
-        let is_blocker = matches!(mode, OpponentKind::StationaryOrClinchBlocker);
+        let is_blocker = matches!(
+            mode,
+            OpponentKind::StationaryOrClinchBlocker | OpponentKind::ActiveShadowGoalie
+        );
         if is_solo {
             stats.solo_episodes += 1;
         }
@@ -3743,6 +4285,9 @@ fn collect_worker_episodes(
                     }
                     motor_opp = match mode {
                         OpponentKind::SoloAbsent | OpponentKind::StationaryOrClinchBlocker => ACT_STOP,
+                        OpponentKind::ActiveShadowGoalie => {
+                            active_shadow_goalie_opponent(&state, opp_team, oi)
+                        }
                         OpponentKind::FastSe2 => {
                             fast_se2_opponent(&state, opp_team, oi, mem_opp.last_action)
                         }
@@ -3823,6 +4368,10 @@ fn collect_worker_episodes(
             let stall_dt = cur_tel.wall_stall_seconds - prev_tel.wall_stall_seconds;
             if stall_dt > 0.02 {
                 macro_reward -= 0.12 * stall_dt;
+            }
+            let slip_dt = cur_tel.track_slip_seconds - prev_tel.track_slip_seconds;
+            if slip_dt > 0.02 {
+                macro_reward -= 0.16 * slip_dt;
             }
             let new_cols = cur_tel.opponent_collisions - prev_tel.opponent_collisions;
             if new_cols > 0 {
@@ -3922,6 +4471,7 @@ struct EvalSummary {
 #[derive(Clone, Copy)]
 enum EvalController<'a> {
     Hierarchical(&'a [f32]),
+    ShadowGoalie,
     FastChaser,
     Idle,
 }
@@ -3973,6 +4523,9 @@ fn play_eval_match(
                 hist_r.update_sensors(&state, Team::Red, ri);
                 match red_ctrl {
                     EvalController::Idle => ACT_STOP,
+                    EvalController::ShadowGoalie => {
+                        active_shadow_goalie_opponent(&state, Team::Red, ri)
+                    }
                     EvalController::FastChaser => {
                         fast_se2_opponent(&state, Team::Red, ri, mem_r.last_action)
                     }
@@ -4011,6 +4564,9 @@ fn play_eval_match(
                 hist_b.update_sensors(&state, Team::Blue, bi);
                 match blue_ctrl {
                     EvalController::Idle => ACT_STOP,
+                    EvalController::ShadowGoalie => {
+                        active_shadow_goalie_opponent(&state, Team::Blue, bi)
+                    }
                     EvalController::FastChaser => {
                         fast_se2_opponent(&state, Team::Blue, bi, mem_b.last_action)
                     }
@@ -4070,7 +4626,7 @@ fn play_eval_match(
 }
 
 fn evaluate_actor(actor_w: &[f32], base_cfg: ArenaConfig, threads: usize) -> EvalSummary {
-    let blocker_scenarios = 16usize;
+    let blocker_scenarios = 20usize;
     let canon_scenarios = 16usize;
     let ood_scenarios = 16usize;
     let solo_scenarios = 24usize;
@@ -4111,10 +4667,15 @@ fn evaluate_actor(actor_w: &[f32], base_cfg: ArenaConfig, threads: usize) -> Eva
                     let cy_l = cfg.left_goal.center_y;
                     let cy_r = cfg.right_goal.center_y;
                     let is_blue = job % 2 == 1;
-                    let kind = (job / 2) % 4;
+                    let kind = (job / 2) % 5;
+                    let opp_ctrl = if kind == 4 {
+                        EvalController::ShadowGoalie
+                    } else {
+                        EvalController::Idle
+                    };
+                    let eval_secs = if kind == 4 { 20 } else { 16 };
                     let (ball, r_pose, b_pose) = match (is_blue, kind) {
-                        (true, 0) => (None, None, None),
-                        (false, 0) => (None, None, None),
+                        (true, 0) | (false, 0) | (true, 4) | (false, 4) => (None, None, None),
                         (true, 1) => (
                             Some(Vec2 { x: fl * 0.48, y: cy_l }),
                             Some((Vec2 { x: 52.0, y: cy_l }, 0.0)),
@@ -4153,9 +4714,9 @@ fn evaluate_actor(actor_w: &[f32], base_cfg: ArenaConfig, threads: usize) -> Eva
                             ball,
                             r_pose,
                             b_pose,
-                            EvalController::Idle,
+                            opp_ctrl,
                             EvalController::Hierarchical(&w),
-                            PHYSICS_HZ * 16,
+                            PHYSICS_HZ * eval_secs,
                         )
                     } else {
                         play_eval_match(
@@ -4164,8 +4725,8 @@ fn evaluate_actor(actor_w: &[f32], base_cfg: ArenaConfig, threads: usize) -> Eva
                             r_pose,
                             b_pose,
                             EvalController::Hierarchical(&w),
-                            EvalController::Idle,
-                            PHYSICS_HZ * 16,
+                            opp_ctrl,
+                            PHYSICS_HZ * eval_secs,
                         )
                     };
                     let scored = if is_blue { res.score_blue } else { res.score_red };

@@ -24,7 +24,7 @@ export type HybridMode =
   | 'OWN_ENDWALL_CLEAR'
   | 'WRONG_SIDE_BYPASS'
   | 'WALL_SCOOP'
-  | 'NEURAL_TACTICAL';
+  | 'OPEN_FIELD';
 
 export type HybridFsmMemory = {
   mode: HybridMode;
@@ -41,7 +41,7 @@ export type HybridFsmMemory = {
 
 export function createHybridFsmMemory(): HybridFsmMemory {
   return {
-    mode: 'NEURAL_TACTICAL',
+    mode: 'OPEN_FIELD',
     recentActions: [],
     anchorPos: null,
     anchorAngle: 0,
@@ -137,114 +137,17 @@ export function evaluateFsmOverride(
     return commitFsm(memory, 'WALL_SCOOP', act, tank);
   }
 
-  // 6. Delegate open-field offense, angled dribbling, ball contests, and defense to Neural Policy
-  memory.mode = 'NEURAL_TACTICAL';
+  // 6. Delegate open-field offense, angled dribbling, ball contests, and defense to geometric controller
+  memory.mode = 'OPEN_FIELD';
   return {
     handled: false,
-    mode: 'NEURAL_TACTICAL',
+    mode: 'OPEN_FIELD',
     actionIndex: ACTION_STOP
   };
 }
 
 /**
- * Post-processes the Neural Policy's logits with:
- * 1) Anti-dither turn hysteresis (prevents 1-tick LEFT <-> RIGHT oscillation),
- * 2) Non-timid anti-ramming shield (prevents T-boning opponent off-ball while allowing close ball contests!).
- */
-export function applyTacticalSafetyAndDitherShield(
-  state: Readonly<GameState>,
-  team: Team,
-  tank: Readonly<Tank>,
-  logits: readonly number[],
-  rawAction: number,
-  memory: HybridFsmMemory
-): number {
-  let action = rawAction;
-
-  // If STOP narrowly won a 5-way argmax simply because FORWARD and TURN split the active vote
-  // (e.g. P(STOP)=0.32, P(FWD)=0.31, P(LEFT)=0.30 while far from ball), pick the best active move!
-  if (action === ACTION_STOP) {
-    let bestActive = ACTION_FORWARD;
-    let bestActiveLogit = Number.NEGATIVE_INFINITY;
-    for (let a = 1; a < logits.length; a += 1) {
-      if (logits[a] > bestActiveLogit) {
-        bestActiveLogit = logits[a];
-        bestActive = a;
-      }
-    }
-    const distBall = Math.hypot(
-      state.ball.position.x - tank.position.x,
-      state.ball.position.y - tank.position.y
-    );
-    if (distBall > 90 && bestActiveLogit > logits[ACTION_STOP] - 0.35) {
-      action = bestActive;
-    }
-  }
-
-  // 1. Anti-dither turn commitment: suppress instant LEFT <-> RIGHT flip-flop
-  const prev = memory.lastAction;
-  const isOppositeTurn =
-    (prev === ACTION_TURN_LEFT && action === ACTION_TURN_RIGHT) ||
-    (prev === ACTION_TURN_RIGHT && action === ACTION_TURN_LEFT);
-
-  if (isOppositeTurn) {
-    const margin = logits[action] - logits[prev];
-    if (margin < 0.38) {
-      const toBallAngle = Math.atan2(
-        state.ball.position.y - tank.position.y,
-        state.ball.position.x - tank.position.x
-      );
-      const errToBall = Math.abs(normalizeAngle(toBallAngle - tank.angle));
-      action = errToBall < 0.30 ? ACTION_FORWARD : prev;
-    }
-  }
-
-  // 2. Non-timid off-ball anti-ramming shield
-  const opponent = state.tanks.find((cand) => cand.team !== team);
-  if (opponent && (action === ACTION_FORWARD || action === ACTION_REVERSE)) {
-    action = filterOffBallRamming(tank, opponent, state.ball.position, action, memory.lastAction);
-  }
-
-  // 3. Fork-dribble goal-cone steering refinement:
-  // When the ball is already captured inside the parabolic fork pocket and we are driving FORWARD
-  // toward the opponent end wall, ensure our heading ray actually points inside the target goal cone
-  // (critical for shifted/narrow goals or long-range dribbles where 10-15 deg error misses the posts!).
-  if (action === ACTION_FORWARD) {
-    const targetGoal = targetGoalForTeam(state.config, team);
-    const cosA = Math.cos(tank.angle);
-    const sinA = Math.sin(tank.angle);
-    const dxB = state.ball.position.x - tank.position.x;
-    const dyB = state.ball.position.y - tank.position.y;
-    const pocketX = dxB * cosA + dyB * sinA - 51.6 * tank.spec.geometryScale;
-    const pocketY = -dxB * sinA + dyB * cosA;
-
-    if (
-      pocketX >= -6 &&
-      pocketX <= state.ball.radius + 18 &&
-      Math.abs(pocketY) <= 30 * tank.spec.geometryScale
-    ) {
-      const aimY = computeOpenGoalAimY(state, team, targetGoal);
-      const goalDx = targetGoal.x - state.ball.position.x;
-      const goalDy = aimY - state.ball.position.y;
-      const goalDist = Math.hypot(goalDx, goalDy);
-      if (goalDist > 55) {
-        const aimErr = normalizeAngle(Math.atan2(goalDy, goalDx) - tank.angle);
-        const safeHalf = Math.max(24, targetGoal.width * 0.32 - state.ball.radius);
-        const coneTol = Math.min(0.16, Math.max(0.055, Math.atan2(safeHalf, goalDist)));
-        if (Math.abs(aimErr) > coneTol && Math.abs(aimErr) < 0.75) {
-          action = aimErr > 0 ? ACTION_TURN_RIGHT : ACTION_TURN_LEFT;
-        }
-      }
-    }
-  }
-
-  recordMemoryTick(memory, action, tank);
-  return action;
-}
-
-/**
- * Full geometric controller used both as the standalone `Traditional AI` opponent
- * and as the Stage-0 expert demonstration policy for open-field states.
+ * Full geometric controller used as the standalone `Traditional FSM` baseline opponent.
  */
 export function geometricTacticalAction(
   state: Readonly<GameState>,
@@ -293,7 +196,7 @@ export function geometricOpenFieldAction(
     );
     desired = clampPoint({ x: guardX, y: intY }, config, tank, false);
   } else {
-    const aimY = computeOpenGoalAimY(state, team, targetGoal);
+    const aimY = computeOpenGoalAimY(state, team);
     const goalAim: Vec2 = { x: targetGoal.x, y: aimY };
     const shotVec = unitVec(ball.position, goalAim, attackSign);
     const pocketReach = 51.6 * tank.spec.geometryScale;

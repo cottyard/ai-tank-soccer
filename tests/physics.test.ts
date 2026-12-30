@@ -111,6 +111,94 @@ describe('3D-derived 2D tank geometry & parabolic soccer fork', () => {
     expect(a.telemetry.opponentCollisions).toBe(1);
     expect(b.telemetry.opponentCollisions).toBe(1);
   });
+
+  it('anchors a stationary opponent via high static friction while the ramming tank slips its tracks', () => {
+    const state = createInitialState();
+    const attacker = state.tanks[0];
+    const stationary = state.tanks[1];
+    state.ball.position = { x: 450, y: 100 };
+
+    // 1) 2.0-second full-speed T-bone ram into a stationary tank
+    attacker.position = { x: 280, y: 300 };
+    attacker.angle = 0;
+    stationary.position = { x: 435, y: 300 };
+    stationary.angle = Math.PI * 0.5;
+    const startPos = { ...stationary.position };
+
+    for (let i = 0; i < 120; i += 1) {
+      stepGame(state, { [attacker.id]: FORWARD }, DT);
+    }
+
+    const stationaryShiftMm = Math.hypot(
+      stationary.position.x - startPos.x,
+      stationary.position.y - startPos.y
+    );
+    expect(stationaryShiftMm).toBeLessThan(1.5);
+    expect(attacker.telemetry.trackSlipSeconds).toBeGreaterThan(1.2);
+    expect(Math.hypot(attacker.velocity.x, attacker.velocity.y)).toBeLessThan(5);
+    expect(tankPartsOverlap(attacker, stationary)).toBe(false);
+
+    // 2) Fork-pivot rotational sweep into an adjacent stationary tank does not shove it sideways
+    const pivotState = createInitialState();
+    const pivoter = pivotState.tanks[0];
+    const blocker = pivotState.tanks[1];
+    pivotState.ball.position = { x: 750, y: 100 };
+    pivoter.position = { x: 330, y: 220 };
+    pivoter.angle = 0;
+    blocker.position = { x: 400, y: 315 };
+    blocker.angle = 0;
+    expect(tankPartsOverlap(pivoter, blocker)).toBe(false);
+    const blockerStart = { ...blocker.position };
+
+    for (let i = 0; i < 90; i += 1) {
+      stepGame(pivotState, { [pivoter.id]: TURN_RIGHT }, DT);
+    }
+
+    const blockerShiftMm = Math.hypot(
+      blocker.position.x - blockerStart.x,
+      blocker.position.y - blockerStart.y
+    );
+    expect(blockerShiftMm).toBeLessThan(1.0);
+    expect(pivoter.telemetry.trackSlipSeconds).toBeGreaterThan(0.5);
+    expect(tankPartsOverlap(pivoter, blocker)).toBe(false);
+  });
+
+  it('cancels symmetric head-on pushing equally while allowing angled glancing scrapes past a parked tank', () => {
+    // 1) Symmetric head-on collision cancels at the midpoint
+    const headOn = createInitialState();
+    headOn.ball.position = { x: 450, y: 100 };
+    headOn.tanks[0].position = { x: 340, y: 300 };
+    headOn.tanks[0].angle = 0;
+    headOn.tanks[1].position = { x: 560, y: 300 };
+    headOn.tanks[1].angle = Math.PI;
+
+    for (let i = 0; i < 90; i += 1) {
+      stepGame(headOn, { 'red-0': FORWARD, 'blue-0': FORWARD }, DT);
+    }
+    const midX = 0.5 * (headOn.tanks[0].position.x + headOn.tanks[1].position.x);
+    expect(Math.abs(midX - 450)).toBeLessThan(1.0);
+    expect(tankPartsOverlap(headOn.tanks[0], headOn.tanks[1])).toBe(false);
+
+    // 2) Glancing ~18-deg brush along a stationary tank's flat side slides past without knocking it away
+    const glance = createInitialState();
+    glance.ball.position = { x: 800, y: 100 };
+    glance.tanks[0].position = { x: 382, y: 382 };
+    glance.tanks[0].angle = -0.28;
+    glance.tanks[1].position = { x: 430, y: 275 };
+    glance.tanks[1].angle = 0;
+    expect(tankPartsOverlap(glance.tanks[0], glance.tanks[1])).toBe(false);
+    const parkedStart = { ...glance.tanks[1].position };
+
+    for (let i = 0; i < 110; i += 1) {
+      stepGame(glance, { 'red-0': FORWARD }, DT);
+    }
+    const parkedShift = Math.hypot(
+      glance.tanks[1].position.x - parkedStart.x,
+      glance.tanks[1].position.y - parkedStart.y
+    );
+    expect(parkedShift).toBeLessThan(1.5);
+    expect(glance.tanks[0].position.x).toBeGreaterThan(460);
+  });
 });
 
 describe('PetTank real-world kinematics, latency, and configurable arena goals', () => {

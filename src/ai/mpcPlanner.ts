@@ -44,17 +44,25 @@ const L = ACTION_TURN_LEFT;
 const R = ACTION_TURN_RIGHT;
 const S = ACTION_STOP;
 
+const TURN_TICKS_SPECTRUM = [1, 2, 3, 4, 5, 7, 9, 11] as const;
+
 function buildStaticCandidatePlans(): readonly (readonly number[])[] {
   const plans: number[][] = [
     Array(HORIZON_STEPS).fill(F),
     Array(HORIZON_STEPS).fill(B)
   ];
 
-  // Dense 1-tick (~15 deg) turn-then-drive spectrum: k = 1..11 ticks of L or R, then F
-  for (let k = 1; k <= 11; k += 1) {
+  // Turn-then-drive spectrum covering fine (~15 deg) through full (~165 deg) pivots
+  for (const k of TURN_TICKS_SPECTRUM) {
     plans.push([...Array(k).fill(L), ...Array(HORIZON_STEPS - k).fill(F)]);
     plans.push([...Array(k).fill(R), ...Array(HORIZON_STEPS - k).fill(F)]);
   }
+
+  // High-speed curving dribble arcs (steer smoothly while preserving forward velocity!)
+  plans.push([F, L, F, F, L, F, F, F, F, F, F, F, F]);
+  plans.push([F, R, F, F, R, F, F, F, F, F, F, F, F]);
+  plans.push([F, F, L, F, F, L, F, F, L, F, F, F, F]);
+  plans.push([F, F, R, F, F, R, F, F, R, F, F, F, F]);
 
   // Non-holonomic Reverse-J wall/clinch backoff -> turn -> forward scoop
   plans.push([B, B, B, L, L, L, L, F, F, F, F, F, F]);
@@ -62,13 +70,13 @@ function buildStaticCandidatePlans(): readonly (readonly number[])[] {
   plans.push([B, B, B, B, L, L, L, L, L, L, F, F, F]);
   plans.push([B, B, B, B, R, R, R, R, R, R, F, F, F]);
 
-  // Drive-in + align parallel / crescent-fork pivot hook
+  // Early, mid, and late approach-then-hook crescent-fork strikes
   plans.push([F, F, L, L, L, L, F, F, F, F, F, F, F]);
   plans.push([F, F, R, R, R, R, F, F, F, F, F, F, F]);
-  plans.push([F, F, F, L, L, L, L, F, F, F, F, F, F]);
-  plans.push([F, F, F, R, R, R, R, F, F, F, F, F, F]);
-  plans.push([F, F, F, F, L, L, L, L, L, F, F, F, F]);
-  plans.push([F, F, F, F, R, R, R, R, R, F, F, F, F]);
+  plans.push([F, F, F, F, L, L, L, L, F, F, F, F, F]);
+  plans.push([F, F, F, F, R, R, R, R, F, F, F, F, F]);
+  plans.push([F, F, F, F, F, F, L, L, L, F, F, F, F]);
+  plans.push([F, F, F, F, F, F, R, R, R, F, F, F, F]);
 
   // Non-holonomic S-curves (flanking dribbles & parallel wall parking!)
   plans.push([L, L, L, F, F, F, F, R, R, R, R, F, F]);
@@ -286,10 +294,16 @@ export function selectCommittedTactic(
     : 9999;
 
   // 1. Urgent incoming shot toward own goal -> prioritize GOALSIDE_INTERCEPT;
-  //    conversely, HARD-MASK defensive retreat on a clean attacking breakaway or even midfield 50/50 race!
+  //    conversely, HARD-MASK passive defensive retreat on breakaways, midfield 50/50 races,
+  //    or whenever we are clearly closer to a slow/loose ball than the opponent!
   const incomingVx = -ball.velocity.x * attackSign;
+  const ballSpeed = Math.hypot(ball.velocity.x, ball.velocity.y);
   const distOwnX = (ball.position.x - ownGoal.x) * attackSign;
+  const tankDistOwnX = (tank.position.x - ownGoal.x) * attackSign;
+  const onGoalSideOfBall = tankDistOwnX <= distOwnX + 12;
   const breakawayOwnX = Math.min(180, config.fieldLength * 0.22);
+  const winningSlowLooseBall =
+    onGoalSideOfBall && dMe + 18 < dOpp && incomingVx < 55 && ballSpeed < 75;
   const contestedMidfieldRace =
     dMe <= dOpp + 38 && incomingVx < 65 && distOwnX > config.fieldLength * 0.34;
   if (
@@ -299,6 +313,7 @@ export function selectCommittedTactic(
   ) {
     logits[TACTIC_GOALSIDE_INTERCEPT] += 2.6;
   } else if (
+    winningSlowLooseBall ||
     (dMe + 70 < dOpp && incomingVx < 65 && distOwnX > breakawayOwnX) ||
     contestedMidfieldRace
   ) {
@@ -645,8 +660,11 @@ export function buildTacticalSubgoal(
   // FlankGate AND the subsequent goal-corner cut-in to that same wing (C0-continuous transition,
   // never cutting back diagonally across the opponent's front fork to the opposite goalpost!).
   if (useFlank && opponent) {
+    const oppShiftedOffGoalCenter =
+      oppDistGoalX < Math.min(175, L * 0.2) &&
+      Math.abs(oppMidY - targetGoal.centerY) > targetGoal.width * 0.22;
     const minWingRoom = Math.min(135, safeWallY + opponent.chassisWidth * 0.5 + 24);
-    if (Math.abs(by - oppMidY) > 18) {
+    if (!oppShiftedOffGoalCenter && Math.abs(by - oppMidY) > 18) {
       const ballSideY: -1 | 1 = by < oppMidY ? -1 : 1;
       const sideHasRoom = ballSideY < 0 ? oppMidY > minWingRoom : W - oppMidY > minWingRoom;
       if (sideHasRoom) {
@@ -660,50 +678,106 @@ export function buildTacticalSubgoal(
   if (needsFlankGate && opponent) {
     avoidOpponentForkTrap = true;
 
-    const anchorY = flankWorldY < 0
-      ? Math.min(opponent.position.y, oppForkY)
-      : Math.max(opponent.position.y, oppForkY);
-    const lateralSpan = opponent.chassisWidth * 0.85 + ball.radius + 72;
-    const minFlankY = safeWallY + 4;
-
-    // If chosen wing is squeezed against the side wall, bypass on the wide-open side!
-    let candY = anchorY + flankWorldY * lateralSpan;
-    if (candY < minFlankY || candY > W - minFlankY) {
-      const altSign = (flankWorldY * -1) as -1 | 1;
-      const altAnchor = altSign < 0
-        ? Math.min(opponent.position.y, oppForkY)
-        : Math.max(opponent.position.y, oppForkY);
-      const altY = altAnchor + altSign * lateralSpan;
-      if (altY >= minFlankY && altY <= W - minFlankY) {
-        flankWorldY = altSign;
-        candY = altY;
+    if (oppOnGoalLine) {
+      // Goalkeeper blocking all direct rays: pull ball diagonally to an optimal shooting-angle
+      // wing sweet-spot (~155-190 mm out, just outside the goalpost line) rather than jamming
+      // it into the dead end-wall corner! Once the keeper shifts laterally, far post opens wide!
+      const sweetDistX = clamp(
+        Math.max(oppDistGoalX + 92, targetGoal.width * 0.8),
+        138,
+        Math.min(225, L * 0.3)
+      );
+      const sweetOffsetY = Math.min(targetGoal.width * 0.56, W * 0.5 - safeWallY - 6);
+      let sweetY = targetGoal.centerY + flankWorldY * sweetOffsetY;
+      if (sweetY < safeWallY + 4 || sweetY > W - safeWallY - 4) {
+        flankWorldY = (flankWorldY * -1) as -1 | 1;
+        sweetY = clamp(
+          targetGoal.centerY + flankWorldY * sweetOffsetY,
+          safeWallY + 4,
+          W - safeWallY - 4
+        );
       }
-    }
-
-    const flankY = clamp(candY, minFlankY, W - minFlankY);
-    // Place gate at oppFrontX initially, and slide it >=105mm ahead of the ball once close so the
-    // geodesic tangent never degenerates to a steep sideways angle as bx approaches oppFrontX!
-    const oppFrontX = opponent.position.x - attackSign * (opponent.forkReach * 0.55 + 24);
-    const minForwardX = bx + attackSign * 105;
-    const rawFlankX =
-      attackSign > 0 ? Math.max(oppFrontX, minForwardX) : Math.min(oppFrontX, minForwardX);
-    const flankMarginX = Math.min(72, safeWallX + 10);
-    const flankX = clamp(rawFlankX, flankMarginX, L - flankMarginX);
-    ballTarget = { x: flankX, y: flankY };
-  } else {
-    // Attacking end-wall outside goalposts -> pull slightly off end wall in front of goal mouth!
-    const distGoalX = (targetGoal.x - bx) * attackSign;
-    if (distGoalX < 85 && Math.abs(by - targetGoal.centerY) > targetGoal.width * 0.45) {
-      ballTarget = {
-        x: targetGoal.x - attackSign * 65,
-        y: targetGoal.centerY
-      };
+      const sweetX = clamp(targetGoal.x - attackSign * sweetDistX, safeWallX, L - safeWallX);
+      ballTarget = { x: sweetX, y: sweetY };
     } else {
-      // Open lane into target goal mouth! Only bias toward a specific corner when opponent is
-      // actually inside the goal corridor; when open net, accept ANY clean trajectory across the goal mouth!
+      const anchorY =
+        flankWorldY < 0
+          ? Math.min(opponent.position.y, oppForkY)
+          : Math.max(opponent.position.y, oppForkY);
+      const lateralSpan = opponent.chassisWidth * 0.85 + ball.radius + 72;
+      const minFlankY = safeWallY + 4;
+
+      // If chosen wing is squeezed against the side wall, bypass on the wide-open side!
+      let candY = anchorY + flankWorldY * lateralSpan;
+      if (candY < minFlankY || candY > W - minFlankY) {
+        const altSign = (flankWorldY * -1) as -1 | 1;
+        const altAnchor =
+          altSign < 0
+            ? Math.min(opponent.position.y, oppForkY)
+            : Math.max(opponent.position.y, oppForkY);
+        const altY = altAnchor + altSign * lateralSpan;
+        if (altY >= minFlankY && altY <= W - minFlankY) {
+          flankWorldY = altSign;
+          candY = altY;
+        }
+      }
+
+      const flankY = clamp(candY, minFlankY, W - minFlankY);
+      // Place gate at oppFrontX initially, and slide it >=105mm ahead of the ball once close so the
+      // geodesic tangent never degenerates to a steep sideways angle as bx approaches oppFrontX!
+      const oppFrontX = opponent.position.x - attackSign * (opponent.forkReach * 0.55 + 24);
+      const minForwardX = bx + attackSign * 105;
+      const rawFlankX =
+        attackSign > 0 ? Math.max(oppFrontX, minForwardX) : Math.min(oppFrontX, minForwardX);
+      const flankMarginX = Math.min(72, safeWallX + 10);
+      const flankX = clamp(rawFlankX, flankMarginX, L - flankMarginX);
+      ballTarget = { x: flankX, y: flankY };
+    }
+  } else {
+    // Attacking end-wall outside goalposts:
+    // - If trapped high/low in the sub-corner (`by` within `safeWallY + 84` of side wall, where the
+    //   tank cannot yet fit between side wall and ball), first pop ball along end wall to `safeWallY + 96`;
+    // - Once there is room behind `by`, pull out to `(175, centerY)` around any near-post goalkeeper!
+    const distGoalX = (targetGoal.x - bx) * attackSign;
+    const minBehindRoomY = safeWallY + 51.6 * scale + ball.radius + 10;
+    if (distGoalX < 85 && Math.abs(by - targetGoal.centerY) > targetGoal.width * 0.45) {
+      if (by < minBehindRoomY || by > W - minBehindRoomY) {
+        const stageY =
+          by < W * 0.5
+            ? Math.min(W * 0.5, minBehindRoomY + 14)
+            : Math.max(W * 0.5, W - minBehindRoomY - 14);
+        ballTarget = {
+          x: clamp(targetGoal.x - attackSign * 42, 32, L - 32),
+          y: stageY
+        };
+      } else {
+        const nearPostGuarded =
+          opponent !== undefined &&
+          oppDistGoalX < 145 &&
+          Math.abs(opponent.position.y - by) < 215;
+        const pullOutX = nearPostGuarded
+          ? Math.min(220, Math.max(168, oppDistGoalX + 88))
+          : 65;
+        ballTarget = {
+          x: clamp(targetGoal.x - attackSign * pullOutX, safeWallX, L - safeWallX),
+          y: targetGoal.centerY
+        };
+        avoidOpponentForkTrap = nearPostGuarded;
+      }
+    } else {
+      // Open lane into target goal mouth:
+      // - After bypassing an outfield blocker on `flankWorldY`, finish into that near corner ONLY if
+      //   that corner ray is actually clear; if a moving goalkeeper shifted to cover the near post
+      //   (exposing the far post!), strike `topology.bestAimY` into the wide-open far corner!
       const safeHalf = Math.max(20, targetGoal.width * 0.5 - ball.radius - 12);
+      const nearCornerClearance =
+        flankWorldY < 0 ? topology.topCornerClearance : topology.bottomCornerClearance;
+      const nearCornerOpen =
+        !oppOnGoalLine &&
+        nearCornerClearance >= topology.blockThreshold &&
+        topology.bestRayClearance <= nearCornerClearance + 26;
       const aimY =
-        useFlank && opponent && topology.oppInGoalCorridor
+        useFlank && opponent && topology.oppInGoalCorridor && nearCornerOpen
           ? clamp(
               targetGoal.centerY + flankWorldY * Math.min(68, safeHalf * 0.8),
               targetGoal.centerY - safeHalf,
@@ -842,32 +916,110 @@ function computeFeasibleSe2PoseForBallTarget(
     }
   }
 
-  // 4) Attacking End Wall Outside Goalposts -> sweep parallel to end wall toward goal mouth!
+  // 4) Attacking End Wall Outside Goalposts -> sweep along end wall (or parabolic wedge when in sub-corner)
   const distTargetX = (targetGoal.x - bx) * attackSign;
-  if (distTargetX < 74 && Math.abs(by - targetGoal.centerY) > targetGoal.width * 0.45) {
+  if (
+    distTargetX < ball.radius + 32 &&
+    Math.abs(by - targetGoal.centerY) > targetGoal.width * 0.45
+  ) {
     const inwardGoalY = by > targetGoal.centerY ? -1 : 1;
     const behindY = by - inwardGoalY * (51.6 * scale + ball.radius + 10);
     if (behindY >= safeWallY && behindY <= W - safeWallY) {
+      const pullDepthX = (targetGoal.x - ballTarget.x) * attackSign;
+      const sweepAngle =
+        pullDepthX > 120
+          ? Math.atan2(ballTarget.y - by, ballTarget.x - bx)
+          : inwardGoalY > 0
+            ? Math.PI * 0.5
+            : -Math.PI * 0.5;
       return {
         x: clamp(targetGoal.x - attackSign * hugWall, hugWall, L - hugWall),
         y: behindY,
-        angle: inwardGoalY > 0 ? Math.PI * 0.5 : -Math.PI * 0.5,
+        angle: sweepAngle,
         isCornerOrPry: true
       };
     }
+    // Bridge the [cornerZone..safeWallY+82] end-wall sub-corner pocket: offset tank centerline
+    // +26mm toward goal/field interior so the parabolic inner ramp squeezes the ball OUT of the corner!
+    const hugOffset = Math.min(Math.min(L, W) * 0.28, Math.max(45, tank.chassisWidth * 0.54));
+    const clampCornerX = Math.min(84 * scale, L * 0.28);
+    return {
+      x: clamp(bx - attackSign * (76 * scale), clampCornerX, L - clampCornerX),
+      y: clamp(by + inwardGoalY * (26 * scale), hugOffset, W - hugOffset),
+      angle: attackSign > 0 ? 0 : Math.PI,
+      isCornerOrPry: true
+    };
   }
 
-  // 5) Open Field (Direct or Geodesic Flank Subgoal!) -> align fork pocket behind ball along `ball -> ballTarget`!
+  // 5) Open Field (Direct or Geodesic Flank Subgoal!) -> align fork pocket behind ball along `ball -> ballTarget`,
+  //    with a C0-smooth geodesic lateral detour when recovering from the wrong (attacking) side of the ball!
   const sdx = ballTarget.x - bx;
   const sdy = ballTarget.y - by;
   const slen = Math.hypot(sdx, sdy) || 1;
   const sux = sdx / slen;
   const suy = sdy / slen;
   const setupDist = 51.6 * scale + ball.radius + 14;
+  const setupX = clamp(bx - sux * setupDist, safeWallX, L - safeWallX);
+  const setupY = clamp(by - suy * setupDist, safeWallY, W - safeWallY);
+
+  // Check if direct travel `tank.position -> (setupX, setupY)` would collide with the ball from the wrong side
+  const aheadOfBall = (tank.position.x - bx) * attackSign;
+  if (aheadOfBall > -12) {
+    const segX = setupX - tank.position.x;
+    const segY = setupY - tank.position.y;
+    const segLen = Math.hypot(segX, segY);
+    if (segLen > 36) {
+      const ux = segX / segLen;
+      const uy = segY / segLen;
+      const relBx = bx - tank.position.x;
+      const relBy = by - tank.position.y;
+      const proj = relBx * ux + relBy * uy;
+      const perp = -relBx * uy + relBy * ux;
+      const avoidR = tank.chassisWidth * 0.54 + ball.radius + 16;
+      if (proj > -8 && proj < segLen + 8 && Math.abs(perp) < avoidR) {
+        // If tank needs to cross from one Y-side of the ball to `setupY` on the opposite Y-side,
+        // arc BEHIND the ball (`bx - attackSign * (avoidR + 10)`) rather than pinning on the wrong Y-side!
+        const crossingBallY = (tank.position.y - by) * (setupY - by) < -180;
+        if (crossingBallY) {
+          const backX = clamp(bx - attackSign * (avoidR + 10), safeWallX, L - safeWallX);
+          const backY = clamp(0.5 * (by + setupY), safeWallY, W - safeWallY);
+          return {
+            x: backX,
+            y: backY,
+            angle: Math.atan2(setupY - backY, setupX - backX),
+            isCornerOrPry: false
+          };
+        }
+        const topRoom = by - safeWallY;
+        const botRoom = W - safeWallY - by;
+        let detourSign: -1 | 1 =
+          Math.abs(setupY - by) > 22
+            ? setupY >= by
+              ? 1
+              : -1
+            : tank.position.y <= by
+              ? -1
+              : 1;
+        if (detourSign < 0 && topRoom < avoidR - 8 && botRoom > topRoom + 18) {
+          detourSign = 1;
+        } else if (detourSign > 0 && botRoom < avoidR - 8 && topRoom > botRoom + 18) {
+          detourSign = -1;
+        }
+        const wpX = clamp(bx - attackSign * 26, safeWallX, L - safeWallX);
+        const wpY = clamp(by + detourSign * (avoidR + 8), safeWallY, W - safeWallY);
+        return {
+          x: wpX,
+          y: wpY,
+          angle: Math.atan2(setupY - wpY, setupX - wpX),
+          isCornerOrPry: false
+        };
+      }
+    }
+  }
 
   return {
-    x: clamp(bx - sux * setupDist, safeWallX, L - safeWallX),
-    y: clamp(by - suy * setupDist, safeWallY, W - safeWallY),
+    x: setupX,
+    y: setupY,
     angle: Math.atan2(suy, sux),
     isCornerOrPry: false
   };
@@ -896,6 +1048,12 @@ function evaluateRollout(
 
   const initOpLastCmd =
     oppIdx >= 0 ? { ...sim.tanks[oppIdx].lastAppliedCommand } : actionIndexToCommand(ACTION_STOP);
+  const oppInitiallyParked =
+    oppIdx >= 0 &&
+    initOpLastCmd.leftTrack === 0 &&
+    initOpLastCmd.rightTrack === 0 &&
+    Math.hypot(sim.tanks[oppIdx].velocity.x, sim.tanks[oppIdx].velocity.y) < 15 &&
+    Math.abs(sim.tanks[oppIdx].angularVelocity) < 0.25;
 
   const initBallWallClear = minWallClearance(sim.ball.position, sim.ball.radius, config);
   const ballInitiallyPinned = initBallWallClear < 18;
@@ -936,7 +1094,11 @@ function evaluateRollout(
 
     if (oppIdx >= 0) {
       const opp = sim.tanks[oppIdx];
-      commandMap[opp.id] = step < 4 ? initOpLastCmd : actionIndexToCommand(ACTION_STOP);
+      commandMap[opp.id] = oppInitiallyParked
+        ? actionIndexToCommand(ACTION_STOP)
+        : step === 0
+          ? initOpLastCmd
+          : predictReactiveOpponentCommand(sim, opp);
     }
 
     if (act !== ACTION_STOP) {
@@ -952,6 +1114,7 @@ function evaluateRollout(
 
     const prevCols = me.telemetry.opponentCollisions;
     const prevStall = me.telemetry.wallStallSeconds;
+    const prevSlip = me.telemetry.trackSlipSeconds;
     const dMeBallBefore = Math.hypot(
       sim.ball.position.x - me.position.x,
       sim.ball.position.y - me.position.y
@@ -994,6 +1157,10 @@ function evaluateRollout(
     if (newStall > 0.01) {
       cumulativePenalty += newStall * 1.15;
     }
+    const newSlip = meAfter.telemetry.trackSlipSeconds - prevSlip;
+    if (newSlip > 0.01 && !contestingBall) {
+      cumulativePenalty += newSlip * 1.35;
+    }
 
     if (subgoal.avoidOpponentForkTrap && oppIdx >= 0) {
       if (ballInOpponentForkMouth(sim.ball.position, sim.ball.radius, sim.tanks[oppIdx]) > 0.15) {
@@ -1011,14 +1178,15 @@ function evaluateRollout(
   const endMe = sim.tanks[meIdx];
   const endBall = sim.ball;
 
-  // Defensive shadow or Clinch-Disengage Stage A: prioritize reaching the flank/intercept pose cleanly!
+  // Defensive shadow or Clinch-Disengage Stage A: allow reverse-J backing out of fork interlocks
+  // while keeping the front fork oriented toward `subgoal.tankPose.angle`!
   if (subgoal.isDefensiveShadow || subgoal.isClinchDisengageStage) {
     const dPose = Math.hypot(
       endMe.position.x - subgoal.tankPose.x,
       endMe.position.y - subgoal.tankPose.y
     );
     const align = Math.cos(normalizeAngle(subgoal.tankPose.angle - endMe.angle));
-    return -2.6 * (dPose / arenaDiag) + 0.55 * align * Math.exp(-dPose / 200) - cumulativePenalty;
+    return -2.65 * (dPose / arenaDiag) + 0.56 * align * Math.exp(-dPose / 190) - cumulativePenalty;
   }
 
   // 1. Geodesic Ball Subgoal / Goal-Mouth Interval progress + own-goal clearance
@@ -1113,12 +1281,7 @@ function evaluateRollout(
       )
     : subgoal.tankPose;
 
-  const dPose = Math.hypot(endMe.position.x - curRef.x, endMe.position.y - curRef.y);
-  const poseAlign = Math.cos(normalizeAngle(curRef.angle - endMe.angle));
-  const nearPoseWeight = Math.exp(-dPose / 220);
-
-  score -= 1.45 * (dPose / arenaDiag);
-  score += 0.48 * poseAlign * nearPoseWeight;
+  score += evaluateUnimodalSe2PosePotential(endMe, curRef, arenaDiag, 1.85, 0.46);
 
   const aheadOfBall = (endMe.position.x - endBall.position.x) * attackSign;
   if (aheadOfBall > endBall.radius * 0.5 && !curRef.isCornerOrPry) {
@@ -1226,6 +1389,7 @@ function prepareLookaheadClone(
       dt.telemetry.trackEffortSeconds = st.telemetry.trackEffortSeconds;
       dt.telemetry.commandSwitches = st.telemetry.commandSwitches;
       dt.telemetry.wallStallSeconds = st.telemetry.wallStallSeconds;
+      dt.telemetry.trackSlipSeconds = st.telemetry.trackSlipSeconds;
       dt.telemetry.opponentCollisions = st.telemetry.opponentCollisions;
       dt.telemetry.opponentCollisionImpulse = st.telemetry.opponentCollisionImpulse;
     }
@@ -1357,6 +1521,65 @@ function updateStagnationWatchdog(
     memory.escapeQueue = [turnAct, turnAct, turnAct, turnAct, F, F, F];
   }
   return true;
+}
+
+function evaluateUnimodalSe2PosePotential(
+  tank: Readonly<Tank>,
+  targetPose: { x: number; y: number; angle: number },
+  arenaDiag: number,
+  distWeight: number,
+  headingWeight: number
+): number {
+  const dx = targetPose.x - tank.position.x;
+  const dy = targetPose.y - tank.position.y;
+  const dPose = Math.hypot(dx, dy);
+  const captureBlend = Math.exp(-(dPose * dPose) / (68 * 68));
+  const refCos = Math.cos(targetPose.angle);
+  const refSin = Math.sin(targetPose.angle);
+  const guideX = dPose > 14 ? (1 - captureBlend) * (dx / dPose) + captureBlend * refCos : refCos;
+  const guideY = dPose > 14 ? (1 - captureBlend) * (dy / dPose) + captureBlend * refSin : refSin;
+  const guideAlign = Math.cos(normalizeAngle(Math.atan2(guideY, guideX) - tank.angle));
+  return -distWeight * (dPose / arenaDiag) + headingWeight * guideAlign;
+}
+
+/**
+ * Lightweight zero-allocation opponent response predictor for active 1v1 MPC rollouts:
+ * models an active opponent steering to defend urgent shots or contest the ball rather than freezing.
+ */
+function predictReactiveOpponentCommand(
+  sim: Readonly<GameState>,
+  opp: Readonly<Tank>
+): CommandMap[string] {
+  const { ball, config } = sim;
+  const oppAttackSign = opp.team === 'red' ? 1 : -1;
+  const oppOwnGoal = ownGoalForTeam(config, opp.team);
+  const incomingToOpp = -ball.velocity.x * oppAttackSign;
+  const distOppOwnX = (ball.position.x - oppOwnGoal.x) * oppAttackSign;
+
+  let tx: number;
+  let ty: number;
+  if (incomingToOpp > 80 && distOppOwnX < config.fieldLength * 0.45) {
+    tx = oppOwnGoal.x + oppAttackSign * 68;
+    const halfMouth = oppOwnGoal.width * 0.42;
+    ty = clamp(ball.position.y, oppOwnGoal.centerY - halfMouth, oppOwnGoal.centerY + halfMouth);
+  } else {
+    const behindBallX = ball.position.x - oppAttackSign * 56;
+    const oppBehind = (ball.position.x - opp.position.x) * oppAttackSign > 22;
+    tx = oppBehind ? ball.position.x : clamp(behindBallX, 54, config.fieldLength - 54);
+    ty = ball.position.y;
+  }
+
+  const dx = tx - opp.position.x;
+  const dy = ty - opp.position.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 14) {
+    return actionIndexToCommand(ACTION_STOP);
+  }
+  const err = normalizeAngle(Math.atan2(dy, dx) - opp.angle);
+  if (Math.abs(err) <= 0.24) {
+    return actionIndexToCommand(ACTION_FORWARD);
+  }
+  return actionIndexToCommand(err > 0 ? ACTION_TURN_RIGHT : ACTION_TURN_LEFT);
 }
 
 function ballInOpponentForkMouth(ballPos: Vec2, ballRadius: number, opp: Readonly<Tank>): number {

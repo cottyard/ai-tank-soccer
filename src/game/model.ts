@@ -272,6 +272,8 @@ export type TankTelemetry = {
   commandSwitches: number;
   /** Time spent energizing motors while stalled against a wall. */
   wallStallSeconds: number;
+  /** Time spent energizing tracks while slipping against an anchored opponent or obstacle. */
+  trackSlipSeconds: number;
   /** Count of frames with tank-to-tank contact (penalized in RL to prevent opponent ramming). */
   opponentCollisions: number;
   /** Cumulative relative normal speed (mm/s) across tank-to-tank impacts. */
@@ -536,6 +538,7 @@ export function createEmptyTelemetry(): TankTelemetry {
     trackEffortSeconds: 0,
     commandSwitches: 0,
     wallStallSeconds: 0,
+    trackSlipSeconds: 0,
     opponentCollisions: 0,
     opponentCollisionImpulse: 0
   };

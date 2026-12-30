@@ -31,9 +31,23 @@ import {
 import { createTraditionalStrategy, traditionalStrategy } from '../src/ai/traditionalStrategy';
 import { humanCommandForTeam } from '../src/game/manualControl';
 import { FIXED_DT, PHYSICS_HZ, simulateMatch } from '../src/game/match';
-import { ballDampingForFriction, createInitialState } from '../src/game/model';
-import { stepGame } from '../src/game/simulation';
-import { FORWARD, REVERSE, STOP, TURN_LEFT, TURN_RIGHT, idleCommands } from '../src/game/strategy';
+import {
+  ballDampingForFriction,
+  createInitialState,
+  ownGoalForTeam,
+  type GameState,
+  type Team
+} from '../src/game/model';
+import { normalizeAngle, stepGame } from '../src/game/simulation';
+import {
+  FORWARD,
+  REVERSE,
+  STOP,
+  TURN_LEFT,
+  TURN_RIGHT,
+  idleCommands,
+  type Strategy
+} from '../src/game/strategy';
 
 describe('5-action discrete command space & manual controls', () => {
   it('maps the 5 hardware-native PetTank actions round-trip', () => {
@@ -164,6 +178,20 @@ describe('64-dim macro-tactical & friction-adaptive observation + Hierarchical T
     const topo = analyzeGoalLaneTopology(state, 'blue');
     expect(topo.directLaneBlocked).toBe(true);
     expect(topo.oppInGoalCorridor).toBe(true);
+  });
+
+  it('lead-predicts a laterally sliding goalkeeper to expose the open far-post shot ray', () => {
+    const state = createInitialState();
+    const cy = state.config.leftGoal.centerY;
+    state.ball.position = { x: 245, y: cy - 55 };
+    // Goalkeeper at y = cy - 18 sliding rapidly upward (-Y) to cover the top near post
+    state.tanks[0].position = { x: 64, y: cy - 18 };
+    state.tanks[0].angle = -Math.PI * 0.5;
+    state.tanks[0].velocity = { x: 0, y: -170 };
+
+    const topo = analyzeGoalLaneTopology(state, 'blue');
+    expect(topo.bottomCornerClearance).toBeGreaterThan(topo.topCornerClearance + 25);
+    expect(topo.bestAimY).toBeGreaterThan(cy + 20);
   });
 });
 
@@ -450,5 +478,83 @@ describe('3-Tier Hierarchical Tactical-RL + Geodesic Routing + SE(2) Physics-Rol
 
     expect(createNeuralStrategy().decide(state, 'red')['red-0']).not.toEqual(FORWARD);
     expect(traditionalStrategy.decide(state, 'red')['red-0']).not.toEqual(FORWARD);
+  });
+
+  it('recovers around a stationary ball from the wrong side without knocking it into own goal', () => {
+    const state = createInitialState({ bluePresent: false });
+    state.ball.position = { x: 250, y: 300 };
+    state.ball.velocity = { x: 0, y: 0 };
+    // Red starts directly on the attacking (wrong) side of the ball facing toward own goal!
+    state.tanks[0].position = { x: 380, y: 302 };
+    state.tanks[0].angle = Math.PI;
+
+    const result = simulateMatch({
+      red: createNeuralStrategy(),
+      blue: { name: 'idle', decide: idleCommands },
+      frames: PHYSICS_HZ * 12,
+      initialState: state
+    });
+
+    expect(result.state.score.blue).toBe(0);
+    expect(result.state.score.red).toBeGreaterThanOrEqual(1);
+  });
+
+  it('outmaneuvers and scores against an active laterally-shadowing goalkeeper', () => {
+    const shadowGoalie: Strategy = {
+      name: 'shadow-goalie',
+      decide(s: Readonly<GameState>, team: Team) {
+        const tank = s.tanks.find((t) => t.team === team);
+        if (!tank) {
+          return {};
+        }
+        const sign = team === 'red' ? 1 : -1;
+        const own = ownGoalForTeam(s.config, team);
+        const distOwnX = (s.ball.position.x - own.x) * sign;
+        const maxHalf = own.width * 0.38;
+        const tx =
+          distOwnX < 185 && Math.abs(s.ball.position.y - own.centerY) < own.width * 0.85
+            ? s.ball.position.x
+            : own.x + sign * 72;
+        const ty =
+          distOwnX < 185 && Math.abs(s.ball.position.y - own.centerY) < own.width * 0.85
+            ? s.ball.position.y
+            : Math.max(own.centerY - maxHalf, Math.min(own.centerY + maxHalf, s.ball.position.y));
+        const dx = tx - tank.position.x;
+        const dy = ty - tank.position.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 12) {
+          const face = normalizeAngle(
+            Math.atan2(s.ball.position.y - tank.position.y, s.ball.position.x - tank.position.x) -
+              tank.angle
+          );
+          if (Math.abs(face) < 0.18) {
+            return {};
+          }
+          return { [tank.id]: face > 0 ? TURN_RIGHT : TURN_LEFT };
+        }
+        const ang = Math.atan2(dy, dx);
+        const fwdErr = normalizeAngle(ang - tank.angle);
+        const revErr = normalizeAngle(ang + Math.PI - tank.angle);
+        if (dist < 110 && Math.abs(revErr) < 0.28) {
+          return { [tank.id]: REVERSE };
+        }
+        if (Math.abs(fwdErr) < 0.24) {
+          return { [tank.id]: FORWARD };
+        }
+        return { [tank.id]: fwdErr > 0 ? TURN_RIGHT : TURN_LEFT };
+      }
+    };
+
+    const state = createInitialState();
+    state.ball.position = { x: 490, y: 230 };
+    const result = simulateMatch({
+      red: shadowGoalie,
+      blue: createNeuralStrategy(),
+      frames: PHYSICS_HZ * 25,
+      initialState: state
+    });
+
+    expect(result.state.score.red).toBe(0);
+    expect(result.state.score.blue).toBeGreaterThanOrEqual(1);
   });
 });

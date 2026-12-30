@@ -58,8 +58,13 @@ export type GoalLaneTopology = {
   bestRayClearance: number;
   /** Goal-line Y coordinate of the best open ray. */
   bestAimY: number;
-  /** True when opponent blocks all direct dribble/shot rays (< 88 mm clearance). */
+  /** True when opponent blocks all direct dribble/shot rays. */
   directLaneBlocked: boolean;
+  /** Effective ray clearance threshold (mm) required for an unblocked shot. */
+  blockThreshold: number;
+  /** Velocity-predicted ray clearance (mm) to the top (-Y) vs bottom (+Y) safe goal corners. */
+  topCornerClearance: number;
+  bottomCornerClearance: number;
   /** Available bypass room (mm) on Attacking-Left (-attackSign * Y) vs Attacking-Right (+attackSign * Y). */
   leftFlankRoom: number;
   rightFlankRoom: number;
@@ -69,11 +74,11 @@ export type GoalLaneTopology = {
   oppInGoalCorridor: boolean;
 };
 
-const GOAL_RAY_OFFSETS = [-0.94, -0.63, -0.31, 0, 0.31, 0.63, 0.94] as const;
+const GOAL_RAY_OFFSETS = [-0.94, -0.71, -0.47, -0.24, 0, 0.24, 0.47, 0.71, 0.94] as const;
 
 /**
  * Analyzes whole-field 2D shot-cone visibility & flanking corridors around the opponent's
- * chassis AND front parabolic soccer fork.
+ * instantaneous AND velocity-predicted chassis + front parabolic soccer fork.
  */
 export function analyzeGoalLaneTopology(
   state: Readonly<GameState>,
@@ -91,6 +96,9 @@ export function analyzeGoalLaneTopology(
       bestRayClearance: 999,
       bestAimY: targetGoal.centerY,
       directLaneBlocked: false,
+      blockThreshold: 64,
+      topCornerClearance: 999,
+      bottomCornerClearance: 999,
       leftFlankRoom: halfW,
       rightFlankRoom: halfW,
       preferredFlankWorldY: ball.position.y <= halfW ? 1 : -1,
@@ -101,10 +109,45 @@ export function analyzeGoalLaneTopology(
   const oppGoalieZone = Math.max(76, opponent.chassisLength * 0.95 + 6);
   const oppDistGoalX = (targetGoal.x - opponent.position.x) * attackSign;
   const oppOnGoalLine = oppDistGoalX < oppGoalieZone;
+  const forkOffset = 52 * opponent.spec.geometryScale;
+  const cosO = Math.cos(opponent.angle);
+  const sinO = Math.sin(opponent.angle);
   const oppForkCenter: Vec2 = {
-    x: opponent.position.x + Math.cos(opponent.angle) * (52 * opponent.spec.geometryScale),
-    y: opponent.position.y + Math.sin(opponent.angle) * (52 * opponent.spec.geometryScale)
+    x: opponent.position.x + cosO * forkOffset,
+    y: opponent.position.y + sinO * forkOffset
   };
+
+  // Lead-predict moving opponent / goalkeeper over shot time-of-flight so sliding keepers
+  // expose the far-post diagonal lane before finishing their lateral shift.
+  const oppSpeed = Math.hypot(opponent.velocity.x, opponent.velocity.y);
+  const ballGoalDist = Math.hypot(
+    targetGoal.x - ball.position.x,
+    targetGoal.centerY - ball.position.y
+  );
+  const predLeadSec = oppSpeed >= 12 ? clamp((ballGoalDist / 250) * 0.75, 0, 0.36) : 0;
+  const oppPredPos: Vec2 =
+    predLeadSec > 0
+      ? {
+          x: clamp(
+            opponent.position.x + opponent.velocity.x * predLeadSec,
+            36,
+            config.fieldLength - 36
+          ),
+          y: clamp(
+            opponent.position.y + opponent.velocity.y * predLeadSec,
+            36,
+            config.fieldWidth - 36
+          )
+        }
+      : opponent.position;
+  const oppPredFork: Vec2 =
+    predLeadSec > 0
+      ? {
+          x: oppPredPos.x + cosO * forkOffset,
+          y: oppPredPos.y + sinO * forkOffset
+        }
+      : oppForkCenter;
+
   // Outfield blockers have room behind them to flank wide outside fork tips; scale corridor margin
   // to both field width and goal width so narrow goals/compact tables open wing shots smoothly.
   const outfieldMargin = clamp(
@@ -118,27 +161,48 @@ export function analyzeGoalLaneTopology(
   const blockThreshold =
     opponent.chassisWidth * 0.5 + ball.radius + (oppOnGoalLine ? 4 : outfieldMargin);
 
+  const evalRayClearance = (aimY: number): number => {
+    const goalPt = { x: targetGoal.x, y: aimY };
+    const cNow = Math.min(
+      segmentPointClearance(ball.position, goalPt, opponent.position),
+      segmentPointClearance(ball.position, goalPt, oppForkCenter)
+    );
+    if (predLeadSec <= 0) {
+      return cNow;
+    }
+    const cPred = Math.min(
+      segmentPointClearance(ball.position, goalPt, oppPredPos),
+      segmentPointClearance(ball.position, goalPt, oppPredFork)
+    );
+    return Math.min(cNow, 0.3 * cNow + 0.7 * cPred);
+  };
+
   let bestClearance = -1;
   let bestScore = Number.NEGATIVE_INFINITY;
   let bestAimY = targetGoal.centerY;
+  let topCornerClearance = 0;
+  let bottomCornerClearance = 0;
 
   for (let i = 0; i < GOAL_RAY_OFFSETS.length; i += 1) {
     const frac = GOAL_RAY_OFFSETS[i];
     // Iterate in team-symmetric order (-attackSign -> +attackSign) so ties remain 100% mirror-symmetric!
     const aimY = targetGoal.centerY + frac * attackSign * safeHalf;
-    const cBody = segmentPointClearance(
-      ball.position,
-      { x: targetGoal.x, y: aimY },
-      opponent.position
-    );
-    const cFork = segmentPointClearance(
-      ball.position,
-      { x: targetGoal.x, y: aimY },
-      oppForkCenter
-    );
-    const clearance = Math.min(cBody, cFork);
+    const clearance = evalRayClearance(aimY);
+    if (i === 0) {
+      if (attackSign > 0) {
+        topCornerClearance = clearance;
+      } else {
+        bottomCornerClearance = clearance;
+      }
+    } else if (i === GOAL_RAY_OFFSETS.length - 1) {
+      if (attackSign > 0) {
+        bottomCornerClearance = clearance;
+      } else {
+        topCornerClearance = clearance;
+      }
+    }
     // Prefer clearly unblocked rays; once > 110 mm clear, gently prefer closer to goal center
-    const cappedClear = Math.min(clearance, 125);
+    const cappedClear = Math.min(clearance, 130);
     const centerBonus = (1 - Math.abs(frac)) * 12;
     const rayScore = cappedClear + (clearance >= blockThreshold ? centerBonus : 0);
 
@@ -157,11 +221,10 @@ export function analyzeGoalLaneTopology(
       Math.max(opponent.chassisWidth * 1.75, targetGoal.width * 0.68);
 
   const wallMargin = Math.max(44, opponent.chassisWidth * 0.55 + 12);
-  const topRoom = Math.max(0, Math.min(opponent.position.y, oppForkCenter.y) - wallMargin);
-  const botRoom = Math.max(
-    0,
-    config.fieldWidth - wallMargin - Math.max(opponent.position.y, oppForkCenter.y)
-  );
+  const effMinOppY = Math.min(opponent.position.y, oppForkCenter.y, oppPredPos.y);
+  const effMaxOppY = Math.max(opponent.position.y, oppForkCenter.y, oppPredPos.y);
+  const topRoom = Math.max(0, effMinOppY - wallMargin);
+  const botRoom = Math.max(0, config.fieldWidth - wallMargin - effMaxOppY);
 
   // Team-symmetric flank rooms: Attacking-Left is -attackSign in world Y
   const leftFlankRoom = attackSign > 0 ? topRoom : botRoom;
@@ -176,6 +239,9 @@ export function analyzeGoalLaneTopology(
     bestRayClearance: bestClearance,
     bestAimY,
     directLaneBlocked: oppBetweenX && bestClearance < blockThreshold,
+    blockThreshold,
+    topCornerClearance,
+    bottomCornerClearance,
     leftFlankRoom,
     rightFlankRoom,
     preferredFlankWorldY,
@@ -305,11 +371,7 @@ export function updateClinchTimer(
   return Math.max(0, history.clinchSeconds - dt * 1.8);
 }
 
-export function computeOpenGoalAimY(
-  state: Readonly<GameState>,
-  team: Team,
-  _targetGoal?: { x: number; centerY: number; width: number }
-): number {
+export function computeOpenGoalAimY(state: Readonly<GameState>, team: Team): number {
   return analyzeGoalLaneTopology(state, team).bestAimY;
 }
 

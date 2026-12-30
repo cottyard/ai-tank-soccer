@@ -45,6 +45,8 @@ console.log(
       blueMotorDuty: Number(((blue.telemetry.activeMotorSeconds / elapsed) * 100).toFixed(1)),
       redSwitches: red.telemetry.commandSwitches,
       blueSwitches: blue.telemetry.commandSwitches,
+      redTrackSlipSec: Number(red.telemetry.trackSlipSeconds.toFixed(2)),
+      blueTrackSlipSec: Number(blue.telemetry.trackSlipSeconds.toFixed(2)),
       tankCollisions: red.telemetry.opponentCollisions
     },
     null,
